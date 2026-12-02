@@ -9,8 +9,8 @@ local.properties
 captures/
 app/build/
 backup/
+deploy/
 *.keystore
 *.jks
-sideloadlydaemon.log
-monitor/*.tsv
-monitor/shots/
+*.docx
+tmp/

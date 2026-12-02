@@ -8,7 +8,30 @@ import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.roundToInt
 
+data class CustomTrack(
+    val perimeterMeters: Double,
+    val rotationDegrees: Double,
+    val clockwise: Boolean,
+) {
+    val valid: Boolean get() = perimeterMeters in 100.0..2000.0 && rotationDegrees in 0.0..360.0
+}
+
 class TrackRoutePlanner {
+    fun buildCustomRoute(center: RoutePoint, track: CustomTrack): List<RoutePoint> {
+        require(track.valid)
+        val scale = track.perimeterMeters / TRACK_LENGTH_METERS
+        val projection = LocalProjection(center)
+        val route = buildOrientedStadium(
+            sampleCount = 360,
+            orientation = TrackOrientation.Horizontal,
+            rotationDegrees = track.rotationDegrees,
+            centerlineLongMeters = (STRAIGHT_LENGTH_METERS + 2 * LANE_ONE_RADIUS_METERS) * scale,
+            centerlineShortMeters = 2 * LANE_ONE_RADIUS_METERS * scale,
+        ).map(projection::unproject)
+        val closedRoute = route + route.first()
+        return if (track.clockwise) closedRoute.reversed() else closedRoute
+    }
+
     fun buildCounterClockwiseRoute(
         center: RoutePoint,
         sourceBounds: List<RoutePoint> = emptyList(),
@@ -135,7 +158,7 @@ class TrackRoutePlanner {
                 y = radiusMeters,
             )
         }
-        for (i in 0 until curveSamples) {
+        for (i in 0..curveSamples) {
             val t = i.toDouble() / curveSamples
             val theta = PI / 2.0 + PI * t
             result += ProjectedPoint(

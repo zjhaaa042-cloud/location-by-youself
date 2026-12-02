@@ -43,6 +43,21 @@ class TrackRoutePlannerTest {
         assertTrue(kotlin.math.abs(verticalFirst.y) > kotlin.math.abs(verticalFirst.x))
     }
 
+    @Test
+    fun customTrack_preservesConfiguredLengthAndCanReverseDirection() {
+        val center = RoutePoint(31.2304, 121.4737)
+        val geometry = CustomTrack(perimeterMeters = 250.0, rotationDegrees = 35.0, clockwise = false)
+        val route = planner.buildCustomRoute(center, geometry)
+        val clockwise = planner.buildCustomRoute(center, geometry.copy(clockwise = true))
+        val length = route.zipWithNext().sumOf { (a, b) -> RouteMath.distanceMeters(a, b) }
+
+        assertEquals(route.first(), route.last())
+        assertEquals(route.reversed(), clockwise)
+        assertTrue(length in 248.0..252.0)
+        val first = TrackRoutePlanner.LocalProjection(center).project(route.first())
+        assertTrue(first.x < 0 && first.y < 0)
+    }
+
     private fun sampleBounds(center: RoutePoint): List<RoutePoint> {
         val projection = TrackRoutePlanner.LocalProjection(center)
         return listOf(

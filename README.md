@@ -84,6 +84,18 @@ macOS / Linux：
 app/build/outputs/apk/debug/app-debug.apk
 ```
 
+### 3.1 Windows 一键部署（可选）
+
+`deploy/` 下带了一套 Windows → Android 部署工具，把「体检 → 构建 → 安装 → 授权 → 设为模拟位置应用 → 启动 → 验证 → 报告」串成一条流水线：
+
+```powershell
+deploy\一键部署.cmd          # 图形界面
+deploy\deploy.cmd doctor     # 环境体检
+deploy\deploy.cmd deploy     # 一键构建并部署
+```
+
+详见 [`deploy/README.md`](deploy/README.md)。
+
 ### 4. 配置设备
 
 1. 打开系统“开发者选项”。

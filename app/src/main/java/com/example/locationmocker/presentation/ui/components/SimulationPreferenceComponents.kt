@@ -2,6 +2,8 @@
 
 package com.example.locationmocker.presentation.ui.components
 
+import com.example.locationmocker.domain.track.TRACK_MIN_SPEED_KMH
+import com.example.locationmocker.domain.track.TRACK_MAX_SPEED_KMH
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -57,25 +59,33 @@ fun SimulationPreferenceSections(
 
     SettingsSection(title = "移动速度", trailing = state.speedLabel()) {
         Slider(
-            value = state.speedKmh,
+            value = if (state.editMode == EditMode.Track) {
+                state.speedKmh.coerceIn(TRACK_MIN_SPEED_KMH, TRACK_MAX_SPEED_KMH)
+            } else {
+                state.speedKmh
+            },
             onValueChange = onSpeedChanged,
-            valueRange = if (state.editMode == EditMode.Track) 6f..12f else 5f..120f,
-            steps = if (state.editMode == EditMode.Track) 11 else 22,
+            valueRange = if (state.editMode == EditMode.Track) TRACK_MIN_SPEED_KMH..TRACK_MAX_SPEED_KMH else 5f..120f,
+            steps = if (state.editMode == EditMode.Track) 39 else 22,
         )
     }
 
-    SettingsSection(title = "播放方式") {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
-        ) {
-            PlaybackMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = state.playbackMode == mode,
-                    onClick = { onPlaybackModeChanged(mode) },
-                    label = { Text(mode.displayName()) },
-                    modifier = Modifier.weight(1f),
-                )
+    if (state.editMode == EditMode.Track) {
+        SettingsSection(title = "播放方式", trailing = "循环跑道") {}
+    } else {
+        SettingsSection(title = "播放方式") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+            ) {
+                PlaybackMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = state.playbackMode == mode,
+                        onClick = { onPlaybackModeChanged(mode) },
+                        label = { Text(mode.displayName()) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
