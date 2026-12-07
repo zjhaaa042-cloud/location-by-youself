@@ -62,18 +62,18 @@ val MaterialTheme.appColors: AppSemanticColors
     @Composable get() = LocalAppSemanticColors.current
 
 private val LightColorScheme = lightColorScheme(
-    primary = Color(0xFF006B5C),
+    primary = Color(0xFF1264CB),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFF9EF2DC),
-    onPrimaryContainer = Color(0xFF00201A),
+    primaryContainer = Color(0xFFDBEBFF),
+    onPrimaryContainer = Color(0xFF0A2D58),
     secondary = Color(0xFF486A73),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFCBE8F0),
     onSecondaryContainer = Color(0xFF031F26),
     tertiary = Color(0xFF765A00),
-    background = Color(0xFFF5FAF7),
+    background = Color(0xFFF4F5F9),
     onBackground = Color(0xFF171D1B),
-    surface = Color(0xFFF8FBF9),
+    surface = Color(0xFFFFFFFF),
     onSurface = Color(0xFF171D1B),
     surfaceVariant = Color(0xFFDBE5E1),
     onSurfaceVariant = Color(0xFF3F4945),
@@ -86,10 +86,10 @@ private val LightColorScheme = lightColorScheme(
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Color(0xFF74D9C5),
-    onPrimary = Color(0xFF00382F),
-    primaryContainer = Color(0xFF005045),
-    onPrimaryContainer = Color(0xFF94F7E0),
+    primary = Color(0xFF91BEFF),
+    onPrimary = Color(0xFF002F66),
+    primaryContainer = Color(0xFF164479),
+    onPrimaryContainer = Color(0xFFD4E6FF),
     secondary = Color(0xFFA8CDDB),
     onSecondary = Color(0xFF10353E),
     secondaryContainer = Color(0xFF294A56),

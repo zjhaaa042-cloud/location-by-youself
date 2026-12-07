@@ -20,6 +20,25 @@ GitHub 与 Gitee 为同步镜像，两个仓库均保留 Android 和 iOS 两条�
 
 当前 README 介绍的是 Android `master` 分支。
 
+## 只想装上用？三步
+
+如果你不是来改代码的，只是想把这套装到手机上：
+
+| 步骤 | 做什么 |
+|---|---|
+| 1 | 手机连电脑，下拉通知栏把 USB 用途改成 **「传输文件」** |
+| 2 | 开开发者选项和 **USB 调试**（不会就打开豆包问：「我的手机是 XXX，怎么开 USB 调试」） |
+| 3 | 双击 `deploy\部署到手机.cmd`，或在仓库目录对 Agent 说 **「帮我部署」** |
+
+完整图文说明见 **[deploy/使用说明.md](deploy/使用说明.md)**。
+
+安装包已随仓库提供，不需要自己编译：
+
+```
+apk/LocationMocker-1.0.0.apk    定位模拟器
+apk/uni-2.7.6-patched.apk       数智体育 2.7.6 改版
+```
+
 ## 功能亮点
 
 | 模式 | 适用场景 | 主要能力 |
@@ -83,6 +102,18 @@ macOS / Linux：
 ```text
 app/build/outputs/apk/debug/app-debug.apk
 ```
+
+### 3.1 Windows 一键部署（可选）
+
+`deploy/` 下带了一套 Windows → Android 部署工具，把「体检 → 构建 → 安装 → 授权 → 设为模拟位置应用 → 启动 → 验证 → 报告」串成一条流水线：
+
+```powershell
+deploy\一键部署.cmd          # 图形界面
+deploy\deploy.cmd doctor     # 环境体检
+deploy\deploy.cmd deploy     # 一键构建并部署
+```
+
+详见 [`deploy/README.md`](deploy/README.md)。
 
 ### 4. 配置设备
 

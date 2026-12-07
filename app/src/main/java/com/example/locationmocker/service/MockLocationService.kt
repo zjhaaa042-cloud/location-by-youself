@@ -1,5 +1,7 @@
 package com.example.locationmocker.service
 
+import com.example.locationmocker.domain.track.TRACK_MIN_SPEED_KMH
+import com.example.locationmocker.domain.track.TRACK_MAX_SPEED_KMH
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.locationmocker.MainActivity
 import com.example.locationmocker.R
@@ -36,6 +39,7 @@ class MockLocationService : Service() {
     private var runnerJob: Job? = null
     private var activeNaturalCursor: NaturalRunCursor? = null
     private var paused = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -44,7 +48,14 @@ class MockLocationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
+        // 系统重启服务、或任务被移除后拉活时 intent 为空/为 RESTORE：
+        // 优先恢复跑道模拟（持久化了完整配置），其次恢复固定点。
+        if (intent == null || intent.action == ACTION_RESTORE) {
+            val routeConfig = readPersistedRouteConfig()
+            if (routeConfig != null) {
+                startRoute(routeConfig)
+                return START_STICKY
+            }
             val restoredPoint = readPersistedFixedPoint()
             if (restoredPoint == null) {
                 stopSelf(startId)
@@ -53,7 +64,7 @@ class MockLocationService : Service() {
             startFixed(restoredPoint)
             return START_STICKY
         }
-        when (intent?.action) {
+        when (intent.action) {
             ACTION_START_FIXED -> startFixed(intent)
             ACTION_START_ROUTE -> startRoute(intent)
             ACTION_PAUSE -> {
@@ -72,13 +83,53 @@ class MockLocationService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // 从最近任务划掉时，主动把前台服务重新拉起，避免定位中断
+        try {
+            val restore = Intent(applicationContext, MockLocationService::class.java)
+                .setAction(ACTION_RESTORE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                applicationContext.startForegroundService(restore)
+            } else {
+                applicationContext.startService(restore)
+            }
+        } catch (_: Exception) {
+            // 后台启动受限时忽略，系统仍会按 START_STICKY 尝试重启
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         runnerJob?.cancel()
         serviceJob.cancel()
+        releaseWakeLock()
         mockController.stop()
         super.onDestroy()
+    }
+
+    /**
+     * 持有 PARTIAL_WAKE_LOCK：后台 CPU 休眠时协程 delay 会被一并冻住，
+     * 位置推送随之停摆；持锁可保证后台持续按间隔推送。
+     */
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val powerManager = getSystemService(PowerManager::class.java) ?: return
+        wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "LocationMocker::MockLocation",
+        ).apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { lock ->
+            if (lock.isHeld) lock.release()
+        }
+        wakeLock = null
     }
 
     private fun startFixed(intent: Intent) {
@@ -89,6 +140,7 @@ class MockLocationService : Service() {
 
     private fun startFixed(point: RoutePoint) {
         activeNaturalCursor = null
+        acquireWakeLock()
         val stationaryCursor = StationaryFixCursor(point)
         paused = false
         SimulationProgressBus.update(
@@ -132,7 +184,6 @@ class MockLocationService : Service() {
     private fun startRoute(intent: Intent) {
         val points = intent.readPoints()
         if (points.isEmpty()) return
-        clearPersistedFixedPoint()
         val speedKmh = intent.getFloatExtra(EXTRA_SPEED_KMH, 5f).coerceIn(5f, 120f)
         val mode = intent.getStringExtra(EXTRA_PLAYBACK_MODE)?.let { raw ->
             PlaybackMode.entries.firstOrNull { it.name == raw }
@@ -141,19 +192,41 @@ class MockLocationService : Service() {
         val routeProfile = intent.getStringExtra(EXTRA_ROUTE_PROFILE)?.let { raw ->
             RouteProfile.entries.firstOrNull { it.name == raw }
         } ?: RouteProfile.Manual
+        startRoute(SimulationConfig(points, speedKmh, mode, intervalMs, routeProfile))
+    }
+
+    private fun startRoute(config: SimulationConfig) {
+        if (config.points.isEmpty()) return
+        clearPersistedFixedPoint()
+        persistRouteConfig(config)
+        acquireWakeLock()
+        val points = config.points
+        val mode = config.mode
+        val routeProfile = config.routeProfile
         val effectiveIntervalMs = if (routeProfile == RouteProfile.TrackRunning) {
             TRACK_RUNNING_INTERVAL_MS
         } else {
-            intervalMs
+            config.updateIntervalMs
         }
-        val config = SimulationConfig(points, speedKmh, mode, effectiveIntervalMs, routeProfile)
+        val effectiveConfig = SimulationConfig(
+            points,
+            config.speedKmh,
+            mode,
+            effectiveIntervalMs,
+            routeProfile,
+        )
         val manualCursor = if (routeProfile == RouteProfile.Manual) {
-            PlaybackCursor(RoutePlanner().buildSamples(config), mode)
+            PlaybackCursor(RoutePlanner().buildSamples(effectiveConfig), mode)
         } else {
             null
         }
         val naturalCursor = if (routeProfile == RouteProfile.TrackRunning) {
-            NaturalRunCursor(points, mode, speedKmh.coerceIn(6f, 12f), effectiveIntervalMs)
+            NaturalRunCursor(
+                points,
+                mode,
+                config.speedKmh.coerceIn(TRACK_MIN_SPEED_KMH, TRACK_MAX_SPEED_KMH),
+                effectiveIntervalMs,
+            )
         } else {
             null
         }
@@ -204,7 +277,7 @@ class MockLocationService : Service() {
     }
 
     private fun updateSpeed(intent: Intent) {
-        val speedKmh = intent.getFloatExtra(EXTRA_SPEED_KMH, 8.5f).coerceIn(6f, 12f)
+        val speedKmh = intent.getFloatExtra(EXTRA_SPEED_KMH, 8.5f).coerceIn(TRACK_MIN_SPEED_KMH, TRACK_MAX_SPEED_KMH)
         activeNaturalCursor?.updateBaseSpeedKmh(speedKmh)
     }
 
@@ -213,6 +286,9 @@ class MockLocationService : Service() {
         runnerJob = null
         activeNaturalCursor = null
         clearPersistedFixedPoint()
+        // 用户主动停止时清掉持久化配置，避免服务重启后又自动开跑
+        clearPersistedRoute()
+        releaseWakeLock()
         mockController.stop()
         if (clearProgress) {
             SimulationProgressBus.clear()
@@ -310,15 +386,71 @@ class MockLocationService : Service() {
             .apply()
     }
 
+    /** 持久化整条跑道配置，供服务被系统重启或任务移除后恢复。 */
+    private fun persistRouteConfig(config: SimulationConfig) {
+        val lats = config.points.joinToString(",") { it.lat.toString() }
+        val lons = config.points.joinToString(",") { it.lon.toString() }
+        getSharedPreferences(SESSION_PREFERENCES, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ROUTE_LATS, lats)
+            .putString(KEY_ROUTE_LONS, lons)
+            .putFloat(KEY_ROUTE_SPEED_KMH, config.speedKmh)
+            .putString(KEY_ROUTE_MODE, config.mode.name)
+            .putLong(KEY_ROUTE_INTERVAL_MS, config.updateIntervalMs)
+            .putString(KEY_ROUTE_PROFILE, config.routeProfile.name)
+            .apply()
+    }
+
+    private fun readPersistedRouteConfig(): SimulationConfig? {
+        val preferences = getSharedPreferences(SESSION_PREFERENCES, MODE_PRIVATE)
+        val rawLats = preferences.getString(KEY_ROUTE_LATS, null) ?: return null
+        val rawLons = preferences.getString(KEY_ROUTE_LONS, null) ?: return null
+        val latValues = rawLats.split(",").mapNotNull { it.toDoubleOrNull() }
+        val lonValues = rawLons.split(",").mapNotNull { it.toDoubleOrNull() }
+        if (latValues.isEmpty() || latValues.size != lonValues.size) return null
+        val points = latValues.indices.map { RoutePoint(latValues[it], lonValues[it]) }
+        val mode = PlaybackMode.entries.firstOrNull {
+            it.name == preferences.getString(KEY_ROUTE_MODE, null)
+        } ?: PlaybackMode.Once
+        val profile = RouteProfile.entries.firstOrNull {
+            it.name == preferences.getString(KEY_ROUTE_PROFILE, null)
+        } ?: RouteProfile.Manual
+        return SimulationConfig(
+            points = points,
+            speedKmh = preferences.getFloat(KEY_ROUTE_SPEED_KMH, 8.5f),
+            mode = mode,
+            updateIntervalMs = preferences.getLong(KEY_ROUTE_INTERVAL_MS, DEFAULT_INTERVAL_MS),
+            routeProfile = profile,
+        )
+    }
+
+    private fun clearPersistedRoute() {
+        getSharedPreferences(SESSION_PREFERENCES, MODE_PRIVATE)
+            .edit()
+            .remove(KEY_ROUTE_LATS)
+            .remove(KEY_ROUTE_LONS)
+            .remove(KEY_ROUTE_SPEED_KMH)
+            .remove(KEY_ROUTE_MODE)
+            .remove(KEY_ROUTE_INTERVAL_MS)
+            .remove(KEY_ROUTE_PROFILE)
+            .apply()
+    }
+
     companion object {
         private const val CHANNEL_ID = "mock_location"
         private const val NOTIFICATION_ID = 31
         private const val SESSION_PREFERENCES = "mock_location_session"
         private const val KEY_FIXED_LATITUDE = "fixed_latitude"
         private const val KEY_FIXED_LONGITUDE = "fixed_longitude"
+        private const val KEY_ROUTE_LATS = "route_lats"
+        private const val KEY_ROUTE_LONS = "route_lons"
+        private const val KEY_ROUTE_SPEED_KMH = "route_speed_kmh"
+        private const val KEY_ROUTE_MODE = "route_mode"
+        private const val KEY_ROUTE_INTERVAL_MS = "route_interval_ms"
+        private const val KEY_ROUTE_PROFILE = "route_profile"
         private const val DEFAULT_INTERVAL_MS = 1_000L
         private const val FIXED_INTERVAL_MS = 250L
-        private const val TRACK_RUNNING_INTERVAL_MS = 250L
+        private const val TRACK_RUNNING_INTERVAL_MS = 120L
 
         const val ACTION_START_FIXED = "com.example.locationmocker.START_FIXED"
         const val ACTION_START_ROUTE = "com.example.locationmocker.START_ROUTE"
@@ -326,6 +458,7 @@ class MockLocationService : Service() {
         const val ACTION_RESUME = "com.example.locationmocker.RESUME"
         const val ACTION_UPDATE_SPEED = "com.example.locationmocker.UPDATE_SPEED"
         const val ACTION_STOP = "com.example.locationmocker.STOP"
+        const val ACTION_RESTORE = "com.example.locationmocker.RESTORE"
 
         private const val EXTRA_LATS = "lats"
         private const val EXTRA_LONS = "lons"

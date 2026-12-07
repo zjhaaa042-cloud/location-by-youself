@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.example.locationmocker.domain.model.RoutePoint
+import com.example.locationmocker.data.FavoriteTrack
 import com.example.locationmocker.presentation.ui.components.AppTopBar
 import com.example.locationmocker.presentation.ui.components.CoordinateCard
 import com.example.locationmocker.presentation.ui.components.MessageTone
@@ -32,7 +33,7 @@ import com.example.locationmocker.presentation.ui.theme.AppSpacing
 import com.example.locationmocker.presentation.ui.theme.LocationMockerTheme
 
 private enum class SavedTab(val label: String) {
-    Favorites("收藏地点"),
+    Favorites("收藏路线"),
     History("历史记录"),
 }
 
@@ -42,8 +43,12 @@ fun SavedScreen(
     onOpenMap: () -> Unit,
     onSelectCoordinate: (RoutePoint) -> Unit,
     modifier: Modifier = Modifier,
+    favoriteTracks: List<FavoriteTrack> = emptyList(),
+    canOpenTrack: Boolean = true,
+    onOpenTrack: (FavoriteTrack) -> Unit = {},
+
 ) {
-    var selectedTab by rememberSaveable { mutableIntStateOf(SavedTab.History.ordinal) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(SavedTab.Favorites.ordinal) }
 
     Scaffold(
         modifier = modifier,
@@ -72,13 +77,22 @@ fun SavedScreen(
                 }
 
                 if (selectedTab == SavedTab.Favorites.ordinal) {
-                    item {
+                    if (favoriteTracks.isEmpty()) item {
                         StateMessage(
-                            title = "还没有收藏地点",
-                            message = "当前业务层尚未提供收藏数据源。你仍可以在地图上选点，并在历史记录中快速返回最近坐标。",
+                            title = "还没有收藏路线",
+                            message = "确认跑道后，点击「收藏此路线」。",
                             tone = MessageTone.Neutral,
-                            actionLabel = "前往地图选点",
+                            actionLabel = "返回地图",
                             onAction = onOpenMap,
+                            modifier = Modifier.padding(horizontal = AppSpacing.md),
+                        )
+                    }
+                    itemsIndexed(favoriteTracks) { index, track ->
+                        CoordinateCard(
+                            title = "跑道 " + (index + 1) + " · " + track.settings.perimeterMeters.toInt() + " 米",
+                            point = track.center,
+                            supportingText = if (canOpenTrack) "点击显示跑道" else "停止当前跑步后可打开",
+                            onClick = { if (canOpenTrack) onOpenTrack(track) },
                             modifier = Modifier.padding(horizontal = AppSpacing.md),
                         )
                     }

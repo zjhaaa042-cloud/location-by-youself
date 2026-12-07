@@ -1,4 +1,4 @@
-.gradle/
+﻿.gradle/
 .idea/
 .agents/
 build/
@@ -8,3 +8,11 @@ local.properties
 *.aab
 captures/
 app/build/
+backup/
+*.keystore
+*.jks
+*.docx
+tmp/
+
+# 仓库内随附安装包，需要提交
+!apk/*.apk

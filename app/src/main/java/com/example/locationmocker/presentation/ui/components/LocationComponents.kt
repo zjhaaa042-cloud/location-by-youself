@@ -52,14 +52,11 @@ fun LocationSearchBar(
         ) {
             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(AppIconSize.standard))
             Spacer(Modifier.width(AppSpacing.sm))
-            Column(modifier = Modifier.weight(1f)) {
-                Text("搜索地点或输入坐标", style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    "也可以直接点击地图选点",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Text(
+                "搜索地址、地点或坐标",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
             Icon(Icons.Default.ChevronRight, contentDescription = null)
         }
     }
