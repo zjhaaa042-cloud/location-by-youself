@@ -19,7 +19,7 @@ struct TrackAdjustPanelView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
-                // 保存到跑道收藏库（同名覆盖），之后可随时载入或导出 GPX 分享
+                // 保存当前跑道，之后可载入继续微调或导出 GPX。
                 Button {
                     viewModel.saveCurrentTrackToLibrary()
                 } label: {
@@ -139,7 +139,7 @@ struct TrackAdjustPanelView: View {
                 Button {
                     viewModel.confirmTrackAndStart()
                 } label: {
-                    Label("确认并开始", systemImage: "play.fill")
+                    Label(viewModel.isInjectionConnecting ? "正在连接…" : "确认并开始", systemImage: "play.fill")
                         .font(.system(size: 14, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -147,6 +147,7 @@ struct TrackAdjustPanelView: View {
                         .foregroundColor(.green)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
+                .disabled(viewModel.simulationControlsLocked)
             }
         }
         .padding(16)

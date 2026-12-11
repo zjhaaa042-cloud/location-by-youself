@@ -47,11 +47,13 @@ final class SavedTracksRepositoryTests: XCTestCase {
                        track.createdAt.timeIntervalSinceReferenceDate, accuracy: 0.001)
     }
 
-    /// 同名跑道覆盖而不是追加（同一操场微调多次只留最新一版）
-    func testAdd_sameNameReplacesInPlace() {
+    func testEditReplacesSameIDAndPreservesCreationTime() {
         let repo = SavedTracksRepository(directory: tempDir)
-        repo.add(makeTrack())
-        var newer = makeTrack()
+        let original = makeTrack()
+        repo.add(original)
+        var newer = original
+        newer.createdAt = .distantFuture
+        newer.name = "新名称"
         newer.perimeterMeters = 200
         newer.rotationDegrees = 90
         repo.add(newer)
@@ -59,6 +61,41 @@ final class SavedTracksRepositoryTests: XCTestCase {
         XCTAssertEqual(repo.tracks.count, 1)
         XCTAssertEqual(repo.tracks[0].perimeterMeters, 200)
         XCTAssertEqual(repo.tracks[0].rotationDegrees, 90)
+        XCTAssertEqual(repo.tracks[0].createdAt, original.createdAt)
+        XCTAssertEqual(repo.tracks[0].name, newer.name)
+    }
+
+    func testSeparateTracksWithSameNameSurviveReloadAndExportSeparately() {
+        let repo = SavedTracksRepository(directory: tempDir)
+        let first = makeTrack(name: "操场 A/B")
+        var second = makeTrack(name: first.name)
+        second.center = RoutePoint(lat: 30, lon: 120)
+        repo.add(first)
+        repo.add(second)
+        let reloaded = SavedTracksRepository(directory: tempDir)
+        XCTAssertEqual(reloaded.tracks.map(\.id), [first.id, second.id])
+        XCTAssertNotEqual(first.exportFileName, second.exportFileName)
+        XCTAssertFalse(first.exportFileName.contains("/"))
+        XCTAssertEqual(first.exportFileName, reloaded.tracks[0].exportFileName)
+    }
+
+    func testDefaultTrackNameSkipsExistingNames() {
+        let repo = SavedTracksRepository(directory: tempDir)
+        let base = "自定义跑道"
+        XCTAssertEqual(repo.availableName(basedOn: base), base)
+        repo.add(makeTrack(name: base))
+        repo.add(makeTrack(name: "\(base) 2"))
+        XCTAssertEqual(repo.availableName(basedOn: base), "\(base) 3")
+    }
+
+    func testPreviouslySavedTrackCanBeEditedWithoutDuplicatingIt() throws {
+        let old = #"[{"id":"1862A788-D3C9-482D-82A7-C68D17D324F9","name":"自定义跑道","center":{"lat":30,"lon":120},"perimeterMeters":400,"rotationDegrees":0,"startOffsetMeters":0,"clockwise":true,"createdAt":123}]"#
+        try Data(old.utf8).write(to: tempDir.appendingPathComponent("saved_tracks.json"))
+        let repo = SavedTracksRepository(directory: tempDir)
+        var edited = try XCTUnwrap(repo.tracks.first)
+        edited.rotationDegrees = 90
+        XCTAssertTrue(repo.add(edited))
+        XCTAssertEqual(SavedTracksRepository(directory: tempDir).tracks, [edited])
     }
 
     /// 不同名跑道各自保留
@@ -87,5 +124,35 @@ final class SavedTracksRepositoryTests: XCTestCase {
                              atomically: true, encoding: .utf8)
         let repo = SavedTracksRepository(directory: tempDir)
         XCTAssertTrue(repo.tracks.isEmpty)
+    }
+}
+
+final class RouteSettingsPersistenceTests: XCTestCase {
+    @MainActor
+    func testRouteEditsPersistWithoutReopeningSettings() throws {
+        let suite = "RouteSettingsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = RoutePoint(lat: 30, lon: 120)
+        let second = RoutePoint(lat: 31, lon: 121)
+        let viewModel = MainViewModel(settingsRepo: SettingsRepository(defaults: defaults))
+        viewModel.routeProfile = .trackRunning
+        viewModel.saveSettings()
+        viewModel.markers = [first, second]
+        viewModel.markers.removeFirst()
+        let restored = MainViewModel(settingsRepo: SettingsRepository(defaults: defaults))
+        XCTAssertEqual(restored.markers, [second])
+        XCTAssertEqual(restored.routePolyline, [second])
+        XCTAssertEqual(restored.routeProfile, .trackRunning)
+        restored.clearMarkers()
+        XCTAssertTrue(SettingsRepository(defaults: defaults).settings.points.isEmpty)
+    }
+
+    func testMissingRouteProfileKeepsOldPoints() throws {
+        let json = #"{"points":[{"lat":30,"lon":120}],"playbackMode":"PingPong"}"#
+        let decoded = try JSONDecoder().decode(SavedSettings.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.routeProfile, .manual)
+        XCTAssertEqual(decoded.playbackMode, .pingPong)
+        XCTAssertEqual(decoded.points, [RoutePoint(lat: 30, lon: 120)])
     }
 }

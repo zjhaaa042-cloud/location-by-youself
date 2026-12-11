@@ -4,6 +4,7 @@ import Combine
 struct SavedSettings: Codable, Equatable {
     var speedKmh: Float = 5
     var playbackMode: PlaybackMode = .once
+    var routeProfile: RouteProfile = .manual
     var points: [RoutePoint] = []
     var trackName: String = ""
     var trackCenter: RoutePoint? = nil
@@ -17,6 +18,7 @@ struct SavedSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         speedKmh = try c.decodeIfPresent(Float.self, forKey: .speedKmh) ?? 5
         playbackMode = try c.decodeIfPresent(PlaybackMode.self, forKey: .playbackMode) ?? .once
+        routeProfile = try c.decodeIfPresent(RouteProfile.self, forKey: .routeProfile) ?? .manual
         points = try c.decodeIfPresent([RoutePoint].self, forKey: .points) ?? []
         trackName = try c.decodeIfPresent(String.self, forKey: .trackName) ?? ""
         trackCenter = try c.decodeIfPresent(RoutePoint.self, forKey: .trackCenter)
@@ -31,11 +33,14 @@ struct SavedSettings: Codable, Equatable {
 final class SettingsRepository: ObservableObject {
     @Published var settings = SavedSettings()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init() { load() }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        load()
+    }
 
     func saveSpeed(_ speedKmh: Float) {
         settings.speedKmh = min(max(speedKmh, 5), 120)
@@ -48,7 +53,13 @@ final class SettingsRepository: ObservableObject {
     }
 
     func savePoints(_ points: [RoutePoint]) {
+        guard settings.points != points else { return }
         settings.points = points
+        persist()
+    }
+
+    func saveRouteProfile(_ profile: RouteProfile) {
+        settings.routeProfile = profile
         persist()
     }
 

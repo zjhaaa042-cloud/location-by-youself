@@ -39,17 +39,29 @@ final class PSKTunnelClient {
         Self.currentPSK = psk
         sock = try openTCPSocket(host: host, port: port)
         do {
-            try startTLS()
+            return try completeHandshake(socket: sock)
         } catch {
             closeAll()
             throw error
         }
+    }
+
+    /// 连续分片也必须在整次握手的截止时间内完成。超时仅关闭底层传输，
+    /// SSL 对象始终由执行握手的线程释放。
+    private func completeHandshake(socket: Int32) throws -> TunnelParameters {
+        let deadline = DispatchTime.now() + .seconds(15)
+        let watchdogQueue = DispatchQueue(label: "LocationMocker.tunnel.handshake")
+        let interrupt = DispatchWorkItem { _ = Darwin.shutdown(socket, SHUT_RDWR) }
+        watchdogQueue.asyncAfter(deadline: deadline, execute: interrupt)
+        defer { watchdogQueue.sync { interrupt.cancel() } }
         do {
-            return try performCDTunnelHandshake()
+            try startTLS()
+            let parameters = try performCDTunnelHandshake()
+            if DispatchTime.now() < deadline { return parameters }
         } catch {
-            closeAll()
-            throw error
+            if DispatchTime.now() < deadline { throw error }
         }
+        throw TunnelError.handshakeFailed("等待 TLS 或 CDTunnel 握手超时")
     }
 
     func close() {
@@ -73,6 +85,14 @@ final class PSKTunnelClient {
         // 禁止 write 触发 SIGPIPE（对端关闭时静默杀进程，无崩溃报告）
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var connectTimeout: Int32 = 15
+        var ioTimeout = timeval(tv_sec: 15, tv_usec: 0)
+        guard setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &connectTimeout, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            let code = errno
+            Darwin.close(fd)
+            throw TunnelError.socketFailed("设置连接超时失败 errno=\(code)")
+        }
         if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) != 0 {
             let e = errno
             Darwin.close(fd)

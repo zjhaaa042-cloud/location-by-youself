@@ -10,10 +10,10 @@ struct ControlPanelView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            if viewModel.isInjectionConnecting || viewModel.isInjectionStopping {
+            if viewModel.isInjectionConnecting || viewModel.isClearingLocation {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(viewModel.isInjectionConnecting ? "正在建立手机独立注入链路…" : "正在清除系统定位…")
+                    Text(viewModel.isClearingLocation ? "正在确认真实位置…" : "正在建立手机独立注入链路…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -22,10 +22,12 @@ struct ControlPanelView: View {
 
             // Main action buttons
             mainActions
+                .disabled(viewModel.isClearingLocation)
 
             // Speed slider (visible during running)
             if viewModel.simulationState == .running || viewModel.simulationState == .paused {
                 speedControl
+                    .disabled(viewModel.isClearingLocation)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -43,11 +45,16 @@ struct ControlPanelView: View {
             SavedRoutesView()
         }
         .sheet(isPresented: $showDiagnostic) {
-            DiagnosticView()
+            DiagnosticView(manager: viewModel.injectionManager)
         }
         .onAppear {
             // 无接触真机验证：devicectl launch 带 -autoDiagnostic 时自动打开诊断
             let args = ProcessInfo.processInfo.arguments
+            #if DEBUG
+            if args.contains("-verifyIndependentInjection") {
+                showDiagnostic = true
+            }
+            #endif
             if args.contains("-autoDiagnostic") || args.contains("-verifyLocation")
                 || ProcessInfo.processInfo.environment["AUTO_DIAGNOSTIC"] == "1" {
                 showDiagnostic = true
@@ -170,6 +177,7 @@ struct ControlPanelView: View {
             toolbarButton(icon: "stethoscope", label: "诊断") {
                 showDiagnostic = true
             }
+            .disabled(viewModel.simulationControlsLocked)
         }
     }
 

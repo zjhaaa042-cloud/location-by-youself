@@ -26,16 +26,18 @@ final class RPPairingClient: @unchecked Sendable {
         case frameIO(String)
         case badResponse(String)
         case pairVerifyRejected
+        case manualPairingUnavailable(String)
         case pairingRejectedByUser(String)
         case serverProofMismatch
         case tlvMissing(String)
 
         var description: String {
             switch self {
-            case .connectFailed(let s): return "连接失败：\(s)"
+            case .connectFailed(let s): return "连接失败：\(s)。请检查 Wi-Fi 和 LocalDevVPN 回环连接。"
             case .frameIO(let s): return "帧读写错误：\(s)"
             case .badResponse(let s): return "响应格式异常：\(s)"
-            case .pairVerifyRejected: return "设备拒绝 pair-verify（身份未知）"
+            case .pairVerifyRejected: return "设备未认可此配对身份，请在已信任的电脑上重新为本机配对。"
+            case .manualPairingUnavailable(let detail): return "设备未认可现有配对身份，首次配对也未完成（\(detail)）。请通过已信任的电脑为当前手机生成配对记录并导入本 App。"
             case .pairingRejectedByUser(let s): return "配对被拒绝：\(s)"
             case .serverProofMismatch: return "SRP 设备证明 M2 校验失败"
             case .tlvMissing(let s): return "TLV 缺少字段：\(s)"
@@ -162,7 +164,11 @@ final class RPPairingClient: @unchecked Sendable {
         sequenceNumber = 0
         try await openConnection(host: host, port: port)
         try await performHandshake(attemptPairVerify: false)
-        try await performManualPairing()
+        do {
+            try await performManualPairing()
+        } catch RPPairingError.frameIO(let message) {
+            throw RPPairingError.manualPairingUnavailable(message)
+        }
 
         // 配对成功后设备会主动断开，必须重连再 verify
         report(.reconnecting, "配对完成，设备断开连接，重新连接并再次验证")
@@ -181,9 +187,11 @@ final class RPPairingClient: @unchecked Sendable {
 
     private func openConnection(host: String, port: UInt16) async throws {
         report(.connecting, "连接 \(host):\(port)")
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.connectionTimeout = 15
         let conn = NWConnection(host: NWEndpoint.Host(host),
                                 port: NWEndpoint.Port(rawValue: port)!,
-                                using: .tcp)
+                                using: NWParameters(tls: nil, tcp: tcpOptions))
         connection = conn
         let box = StateBox()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -250,14 +258,31 @@ final class RPPairingClient: @unchecked Sendable {
     }
 
     /// 接收一帧并解析 JSON。
-    private func receiveFrame() async throws -> [String: Any] {
+    private func receiveFrame(timeout: Duration = .seconds(15)) async throws -> [String: Any] {
         guard let conn = connection else { throw RPPairingError.frameIO("无连接") }
-        let header = try await receiveExact(conn, length: 11)
-        guard header.prefix(9) == Data("RPPairing".utf8) else {
-            throw RPPairingError.badResponse("帧 magic 不匹配")
+        let body = try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                let header = try await self.receiveExact(conn, length: 11)
+                guard header.prefix(9) == Data("RPPairing".utf8) else {
+                    throw RPPairingError.badResponse("帧 magic 不匹配")
+                }
+                let length = Int(header[9]) << 8 | Int(header[10])
+                return try await self.receiveExact(conn, length: length)
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw RPPairingError.frameIO("等待配对服务回复超时")
+            }
+            defer { group.cancelAll() }
+            do {
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
+            } catch {
+                // NWConnection 的接收回调需显式取消连接才能解除等待。
+                conn.cancel()
+                throw error
+            }
         }
-        let len = Int(header[9]) << 8 | Int(header[10])
-        let body = try await receiveExact(conn, length: len)
         guard let json = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             throw RPPairingError.badResponse("JSON 解析失败")
         }
@@ -296,8 +321,8 @@ final class RPPairingClient: @unchecked Sendable {
         sequenceNumber += 1
     }
 
-    private func receivePlain() async throws -> [String: Any] {
-        let frame = try await receiveFrame()
+    private func receivePlain(timeout: Duration = .seconds(15)) async throws -> [String: Any] {
+        let frame = try await receiveFrame(timeout: timeout)
         guard let message = frame["message"] as? [String: Any],
               let plain = message["plain"] as? [String: Any],
               let payload = plain["_0"] as? [String: Any] else {
@@ -320,8 +345,8 @@ final class RPPairingClient: @unchecked Sendable {
     }
 
     /// 接收 pairingData 事件（处理 awaitingUserConsent / 拒绝）。
-    private func receivePairingData() async throws -> Data {
-        let payload = try await receivePlain()
+    private func receivePairingData(timeout: Duration = .seconds(15)) async throws -> Data {
+        let payload = try await receivePlain(timeout: timeout)
         guard let event = payload["event"] as? [String: Any],
               let eventBody = event["_0"] as? [String: Any] else {
             throw RPPairingError.badResponse("缺少 event._0")
@@ -334,7 +359,7 @@ final class RPPairingClient: @unchecked Sendable {
         }
         if eventBody["awaitingUserConsent"] != nil {
             // 设备正在等待用户确认 Trust 对话框，继续等下一帧
-            return try await receivePairingData()
+            return try await receivePairingData(timeout: .seconds(60))
         }
         if let rejected = eventBody["pairingRejectedWithError"] as? [String: Any] {
             let wrapped = rejected["wrappedError"] as? [String: Any]
@@ -446,7 +471,7 @@ final class RPPairingClient: @unchecked Sendable {
         ])
         try sendPairingData(tlv, kind: "setupManualPairing",
                             startNewSession: true, sendingHost: Self.hostName)
-        let consentTLV = try TLV8.decode(await receivePairingData())
+        let consentTLV = try TLV8.decode(await receivePairingData(timeout: .seconds(60)))
         if let errorCode = TLV8.first(.error, in: consentTLV)?.first {
             throw RPPairingError.pairingRejectedByUser("设备错误码 \(errorCode)")
         }

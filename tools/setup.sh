@@ -8,6 +8,7 @@
 #   tools/setup.sh                 # 自动检测唯一连接的设备
 #   tools/setup.sh --udid YOUR_UDID   # 多台设备时手动指定
 set -euo pipefail
+umask 077
 
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$SELF")/.."   # 始终在 ios/ 目录下工作
@@ -27,18 +28,19 @@ fail() { echo "错误: $1" >&2; exit 1; }
 echo "==> 1/5 检查依赖"
 command -v xcrun >/dev/null || fail "未找到 xcrun,请先安装 Xcode"
 command -v xcodegen >/dev/null || fail "未找到 xcodegen: brew install xcodegen"
-command -v pymobiledevice3 >/dev/null || fail "未找到 pymobiledevice3: pipx install pymobiledevice3"
+command -v pymobiledevice3 >/dev/null || fail "未找到 pymobiledevice3，请按 README 激活 Mac 配对虚拟环境"
 python3 -c 'import pymobiledevice3' 2>/dev/null || fail \
-  "python3 无法 import pymobiledevice3(pipx 只对命令行生效)。请执行: pip3 install pymobiledevice3,或在有该包的虚拟环境中运行本脚本"
+  "请使用 README 指定的 Python 配对虚拟环境"
 
 if [[ -z "$UDID" ]]; then
   echo "==> 2/5 检测已连接的 iPhone"
-  json_file="$(mktemp -t devicectl).json"
-  trap 'rm -f "$json_file"' EXIT
+  json_file="$(mktemp -d -t location-devices)/devices.json"
+  trap 'rm -f "$json_file"; rmdir "${json_file%/*}"' EXIT
   xcrun devicectl list devices --json-output "$json_file" >/dev/null \
     || fail "devicectl 查询失败,请确认 Xcode 已正确安装"
 
-  mapfile -t devices < <(python3 - "$json_file" <<'PY'
+  devices=()
+  while IFS= read -r device; do devices+=("$device"); done < <(python3 - "$json_file" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)

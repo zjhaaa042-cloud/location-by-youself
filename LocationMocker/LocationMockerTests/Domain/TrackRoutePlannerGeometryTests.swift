@@ -26,6 +26,14 @@ final class TrackRoutePlannerGeometryTests: XCTestCase {
         return (xs.max()! - xs.min()!, ys.max()! - ys.min()!)
     }
 
+    func testDefaultTrackOrientationMatchesLongAxis() {
+        for orientation in TrackOrientation.allCases {
+            let points = planner.generateOvalTrack(center: center, rotationDegrees: orientation.rotationDegrees)
+            let span = projectedExtents(of: points, origin: center)
+            XCTAssertEqual(span.y > span.x, orientation == .vertical)
+        }
+    }
+
     /// 周长按请求值生成（48 点离散化以弦逼近弧，周长会略小于连续几何值，允许 1.5m 误差）
     func testGenerate_requestedPerimeter400m() {
         let points = planner.generateOvalTrack(center: center, perimeterMeters: 400)

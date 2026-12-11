@@ -21,24 +21,46 @@ final class SavedTracksRepository: ObservableObject {
         load()
     }
 
-    /// 保存跑道；同名跑道直接覆盖（同一操场微调多次只留最新一版）
-    func add(_ track: SavedTrack) {
-        if let index = tracks.firstIndex(where: { $0.name == track.name }) {
-            tracks[index] = track
-        } else {
-            tracks.append(track)
+    func availableName(basedOn name: String) -> String {
+        let names = Set(tracks.map(\.name))
+        var candidate = name
+        var number = 2
+        while names.contains(candidate) {
+            candidate = "\(name) \(number)"
+            number += 1
         }
-        persist()
+        return candidate
+    }
+
+    @discardableResult
+    func add(_ track: SavedTrack) -> Bool {
+        var updated = tracks
+        if let index = updated.firstIndex(where: { $0.id == track.id }) {
+            var edited = track
+            edited.createdAt = updated[index].createdAt
+            updated[index] = edited
+        } else {
+            updated.append(track)
+        }
+        return persist(updated)
     }
 
     func delete(atOffsets offsets: IndexSet) {
-        tracks.remove(atOffsets: offsets)
-        persist()
+        var updated = tracks
+        updated.remove(atOffsets: offsets)
+        persist(updated)
     }
 
-    private func persist() {
-        guard let data = try? encoder.encode(tracks) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+    @discardableResult
+    private func persist(_ updated: [SavedTrack]) -> Bool {
+        do {
+            let data = try encoder.encode(updated)
+            try data.write(to: fileURL, options: .atomic)
+            tracks = updated
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func load() {

@@ -188,7 +188,7 @@ struct ContentView: View {
             .background(.ultraThinMaterial)
             .clipShape(Circle())
         }
-        .disabled(viewModel.isLocating)
+        .disabled(viewModel.isLocating || viewModel.isClearingLocation)
     }
 
     /// 对准模式提示条：引导用户平移地图对准操场，确认后生成跑道
@@ -249,10 +249,12 @@ struct ContentView: View {
             if viewModel.isKeepAliveActive {
                 keepAliveChip
             }
-            if viewModel.isInjectionConnecting {
-                injectionChip(text: "连接注入", color: .blue, icon: "link")
-            } else if viewModel.isInjectionStopping {
+            if viewModel.isClearingLocation {
                 injectionChip(text: "清除中", color: .orange, icon: "location.slash")
+            } else if viewModel.isInjectionConnecting {
+                injectionChip(text: "连接注入", color: .blue, icon: "link")
+            } else if case .accepted = viewModel.injectionManager.phase {
+                injectionChip(text: "待定位确认", color: .orange, icon: "location.circle")
             } else if viewModel.isRemoteInjectionActive {
                 injectionChip(text: "系统注入", color: .purple, icon: "location.fill")
             }

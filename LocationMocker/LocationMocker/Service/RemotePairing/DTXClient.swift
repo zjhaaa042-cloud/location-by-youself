@@ -86,10 +86,10 @@ final class DTXClient {
     }
 
     /// 清除模拟定位（stopLocationSimulation，无回复）。
-    func stopLocation() {
+    func stopLocation() throws {
         let identifier = nextMessageIdentifier
         nextMessageIdentifier &+= 1
-        try? tcp.send(Self.buildStopMessage(msgId: identifier))
+        try tcp.send(Self.buildStopMessage(msgId: identifier))
         log("DTX 已发送 stopLocationSimulation")
     }
 

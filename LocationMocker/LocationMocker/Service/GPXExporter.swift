@@ -3,7 +3,7 @@ import CoreLocation
 
 enum GPXExporter {
 
-    /// Generate a GPX file string from a list of waypoints.
+    /// Export the route's map coordinates in the WGS-84 datum required by GPX.
     static func generateGPX(
         name: String,
         points: [RoutePoint],
@@ -24,7 +24,8 @@ enum GPXExporter {
         """
 
         let now = Date()
-        for (index, point) in points.enumerated() {
+        for (index, mapPoint) in points.enumerated() {
+            let point = CoordinateTransform.gcj02ToWgs84(mapPoint)
             let timestamp = includeTimestamps
                 ? now.addingTimeInterval(Double(index) * intervalSeconds)
                 : nil
@@ -66,8 +67,9 @@ enum GPXExporter {
     }
 
     /// Generate a GPX containing waypoints (for single-point simulation in Xcode).
-    static func generateWaypointGPX(name: String, point: RoutePoint) -> String {
-        """
+    static func generateWaypointGPX(name: String, point mapPoint: RoutePoint) -> String {
+        let point = CoordinateTransform.gcj02ToWgs84(mapPoint)
+        return """
         <?xml version="1.0" encoding="UTF-8"?>
         <gpx version="1.1"
              creator="LocationMocker iOS"

@@ -6,7 +6,7 @@ struct MapView: View {
 
     var body: some View {
         MapReader { proxy in
-            Map(position: mapPosition) {
+            Map(position: $viewModel.mapPosition) {
                 // Route polyline
                 if viewModel.routePolyline.count >= 2 {
                     MapPolyline(coordinates: viewModel.routePolyline.map {
@@ -60,10 +60,8 @@ struct MapView: View {
                 }
             }
             .mapStyle(viewModel.mapIsSatellite ? .imagery : .standard)
-            // 相机实时同步回 viewModel.mapRegion（iOS 17+），
-            // 保证「以地图中心生成跑道」用的是用户松手时真正的视野中心
             .onMapCameraChange(frequency: .continuous) { context in
-                viewModel.mapRegion = context.region
+                viewModel.updateVisibleRegion(context.region)
             }
             .onTapGesture { position in
                 // 瞄准/微调模式下点击地图不再误加标记点
@@ -73,16 +71,5 @@ struct MapView: View {
                 }
             }
         }
-    }
-
-    private var mapPosition: Binding<MapCameraPosition> {
-        Binding(
-            get: { .region(viewModel.mapRegion) },
-            set: {
-                if let region = $0.region {
-                    viewModel.mapRegion = region
-                }
-            }
-        )
     }
 }

@@ -90,11 +90,13 @@ Mac/Xcode 构建用户按本节准备环境和首次配对。Windows 用户直�
 - `pymobiledevice3` 9.x（导出配对记录、建立 RemotePairing 用）
 
 ```bash
-brew install xcodegen pipx
-pipx install pymobiledevice3
+brew install xcodegen python@3.12
+python3.12 -m venv ~/.venvs/location-pairing
+source ~/.venvs/location-pairing/bin/activate
+python -m pip install 'pymobiledevice3==9.40.0' 'srptools==1.0.1'
 ```
 
-注意：`pipx install` 只对命令行生效；配对脚本内部用 `python3` 运行，需要当前 `python3` 能 import 该包（例如 `pip3 install pymobiledevice3`，或在对应虚拟环境中运行）。
+请在上述虚拟环境中执行后续配对步骤。这一版 pymobiledevice3 传递十六进制编码的 SRP 证明，和 srptools 2.x 的字节参数格式不兼容。
 
 ### 2. iPhone 端条件
 
@@ -147,6 +149,15 @@ RemotePairing 使用设备专属 Ed25519 私钥。仓库不会、也绝不能包
    ```
 
 脚本默认写入 `LocationMocker/LocationMocker/Resources/Debug/rp_pairing_file.plist`。该文件和 lockdown 记录都含私钥，已由 `.gitignore` 排除，**不要上传、分享或复制到其他设备**。
+
+已经安装的个人签名版也可直接更新 App 沙盒中的配对身份。仅当当前安装包没有内置配对文件时使用；将下面的应用标识替换为实际安装的标识。覆盖更新 App 会保留沙盒，卸载会清除它。
+
+```bash
+xcrun devicectl device copy to --device YOUR_UDID \
+  --domain-type appDataContainer --domain-identifier com.zhangjiahui.locationmocker.personal \
+  --source LocationMocker/LocationMocker/Resources/Debug/rp_pairing_file.plist \
+  --destination 'Library/Application Support/rp_pairing_file.plist'
+```
 
 > 也可以直接运行 `tools/setup.sh`，一键完成「查询 UDID → 导出 lockdown 记录 → 生成 RemotePairing 文件 → xcodegen 生成工程 → 打开 Xcode」。多台设备同时连接时脚本会列出候选，也可用 `tools/setup.sh --udid YOUR_UDID` 直接指定。
 

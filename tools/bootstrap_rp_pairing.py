@@ -7,11 +7,13 @@ Requires pymobiledevice3 9.x and an iPhone already trusted by this Mac.
 
 import argparse
 import asyncio
+import os
 import plistlib
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+from importlib.metadata import version
 
 from pymobiledevice3.exceptions import RemotePairingCompletedError
 from pymobiledevice3.lockdown import create_using_usbmux
@@ -37,6 +39,10 @@ def parse_args() -> argparse.Namespace:
 
 
 async def run(args: argparse.Namespace) -> int:
+    # pymobiledevice3 9.x passes hex-encoded bytes to verify_proof.
+    if version("pymobiledevice3").startswith("9.") and int(version("srptools").split(".")[0]) >= 2:
+        print("Pairing dependency mismatch: install srptools==1.0.1 in this environment.", file=sys.stderr)
+        return 2
     if not args.lockdown_record.is_file():
         print(f"Lockdown record not found: {args.lockdown_record}", file=sys.stderr)
         return 2
@@ -70,8 +76,14 @@ async def run(args: argparse.Namespace) -> int:
             "private_key": record["private_key"],
         }
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_bytes(plistlib.dumps(output))
-        args.output.chmod(0o600)
+        stream = tempfile.NamedTemporaryFile(dir=args.output.parent, delete=False)
+        temporary_path = Path(stream.name)
+        try:
+            with stream:
+                plistlib.dump(output, stream)
+            os.replace(temporary_path, args.output)
+        finally:
+            temporary_path.unlink(missing_ok=True)
         print(f"[bootstrap] wrote {args.output} (mode 0600; never commit this file)")
         return 0
 

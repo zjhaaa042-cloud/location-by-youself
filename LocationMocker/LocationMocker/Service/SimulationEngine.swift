@@ -8,6 +8,7 @@ final class SimulationEngine: ObservableObject {
     @Published var progress: SimulationProgress?
 
     private var config: SimulationConfig?
+    private var manualSpeedKmh: Float = 5
     private var manualCursor: PlaybackCursor?
     private var naturalCursor: NaturalRunCursor?
     private var timer: Timer?
@@ -55,6 +56,7 @@ final class SimulationEngine: ObservableObject {
         } else {
             let samples = RoutePlanner().buildSamples(config: config)
             manualCursor = PlaybackCursor(samples: samples, mode: config.mode)
+            manualSpeedKmh = config.speedKmh
             naturalCursor = nil
         }
 
@@ -79,6 +81,8 @@ final class SimulationEngine: ObservableObject {
     }
 
     func updateSpeed(_ speedKmh: Float) {
+        guard speedKmh.isFinite, speedKmh > 0 else { return }
+        manualSpeedKmh = speedKmh
         naturalCursor?.updateBaseSpeedKmh(speedKmh)
     }
 
@@ -96,14 +100,22 @@ final class SimulationEngine: ObservableObject {
 
     private func tick() {
         guard !paused else { return }
-        let sample = naturalCursor?.next() ?? manualCursor?.next()
+        let sample: RouteSample?
+        if let manualCursor, let config {
+            let interval = Double(config.updateIntervalMs) / 1000
+            let sampleSpacing = max(1, Double(RouteMath.speedKmhToMetersPerSecond(config.speedKmh)) * interval)
+            let speed = RouteMath.speedKmhToMetersPerSecond(manualSpeedKmh)
+            sample = manualCursor.next(atRate: Double(speed) * interval / sampleSpacing)
+        } else {
+            sample = naturalCursor?.next()
+        }
         guard let sample else {
             stop()
             return
         }
         progress = SimulationProgress(
             point: sample.point,
-            speedMetersPerSecond: sample.speedMetersPerSecond,
+            speedMetersPerSecond: manualCursor == nil ? sample.speedMetersPerSecond : RouteMath.speedKmhToMetersPerSecond(manualSpeedKmh),
             bearingDegrees: sample.bearingDegrees,
             isRoute: true
         )

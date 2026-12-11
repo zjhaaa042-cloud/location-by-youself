@@ -69,22 +69,14 @@ struct PairingIdentity {
 
     // MARK: - 调试用 lockdown 记录检测
 
-    /// 检测 bundle 内附带的 lockdown 配对记录（格式与 RPPairing 不兼容，仅作诊断展示）。
+    /// 日志只记录远程配对身份的来源，不输出配对文件内容。
     static func inspectBundledLockdownRecord() -> String {
-        guard let url = Bundle.main.url(forResource: "pairing_record", withExtension: "mobiledevicepairing"),
-              let data = try? Data(contentsOf: url),
-              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            return "未找到随包配对记录"
+        if loadBundled() != nil {
+            return "将使用安装包中的远程配对身份，等待设备验证"
         }
-        var parts: [String] = ["检测到随包 pairing_record.mobiledevicepairing（lockdown RSA 格式）"]
-        if let hostID = dict["HostID"] as? String {
-            parts.append("HostID: \(hostID)")
+        if FileManager.default.fileExists(atPath: storeURL.path) {
+            return "检测到此 App 已保存的远程配对身份，等待设备验证"
         }
-        if Bundle.main.url(forResource: "rp_pairing_file", withExtension: "plist") != nil {
-            parts.append("已载入随包 Ed25519 rp_pairing_file（桌面引导产物，pair-verify 应直接通过）")
-        } else if dict["HostCertificate"] != nil {
-            parts.append("含 HostCertificate/私钥，但 RPPairing 需要 Ed25519 身份，无法用于本次握手")
-        }
-        return parts.joined(separator: "；")
+        return "尚无远程配对身份，将尝试首次配对"
     }
 }

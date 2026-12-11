@@ -13,13 +13,16 @@ enum TrackSetupMode {
 final class MainViewModel: ObservableObject {
     // MARK: - Published state
 
-    @Published var mapRegion = MKCoordinateRegion(
+    @Published var mapPosition: MapCameraPosition = .automatic
+    private(set) var mapRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 39.9042, longitude: 116.4074),
         span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
     )
     /// 地图样式：false = 标准，true = 卫星（按钮状态提升到这里，按钮才能放进布局流）
     @Published var mapIsSatellite = false
-    @Published var markers: [RoutePoint] = []
+    @Published var markers: [RoutePoint] = [] {
+        didSet { settingsRepo.savePoints(markers) }
+    }
     @Published var routePolyline: [RoutePoint] = []
     @Published var currentLocation: RoutePoint?
     @Published var simulationState: SimulationState = .idle
@@ -44,13 +47,17 @@ final class MainViewModel: ObservableObject {
     /// 正在分析地图快照识别跑道形状（色值分析进行中，用于瞄准条按钮 loading 态）
     @Published var isAnalyzingTrackShape = false
     private var trackWorkingCenter: RoutePoint?
+    private var workingTrackID = UUID()
+    private var trackRevision = UUID()
 
     /// 跑道回放起点坐标（用于地图起点标记）
     var trackStartPoint: RoutePoint? { trackPreview.first }
 
     // MARK: - Settings
 
-    @Published var speedKmh: Float = 5
+    @Published var speedKmh: Float = 5 {
+        didSet { engine.updateSpeed(speedKmh) }
+    }
     @Published var playbackMode: PlaybackMode = .once
     @Published var routeProfile: RouteProfile = .manual
     @Published var trackName: String = ""
@@ -61,15 +68,27 @@ final class MainViewModel: ObservableObject {
 
     let engine = SimulationEngine()
     let injectionManager = RemoteInjectionManager()
-    let settingsRepo = SettingsRepository()
-    let trackDetector = TrackDetector()
+    let settingsRepo: SettingsRepository
+    typealias TrackSearch = (CLLocationCoordinate2D, @escaping (TrackDetectionResult) -> Void) -> Void
+    typealias TrackAnalysis = (RoutePoint, Double, @escaping (TrackShapeEstimate?) -> Void) -> Void
+    private let findTracks: TrackSearch
+    private let analyzeTrack: TrackAnalysis
     let routePlanner = RoutePlanner()
     let savedTracksRepo = SavedTracksRepository()
 
     private var cancellables = Set<AnyCancellable>()
     private var previousSimulationState: SimulationState = .idle
+    private var stoppedByInterruption = false
+    private var showingSimulatedLocation = false
+    private var locateRequestID: UUID?
 
-    init() {
+    init(settingsRepo: SettingsRepository = SettingsRepository(),
+         findTracks: @escaping TrackSearch = TrackDetector().findNearbyTracks,
+         analyzeTrack: TrackAnalysis? = nil) {
+        self.settingsRepo = settingsRepo
+        self.findTracks = findTracks
+        self.analyzeTrack = analyzeTrack ?? Self.analyzeTrackShape
+        moveCamera(to: mapRegion)
         isJailbroken = TweakBridge.isJailbroken
         isTweakMode = isJailbroken // 越狱设备默认启用 tweak 模式
         loadSettings()
@@ -79,7 +98,6 @@ final class MainViewModel: ObservableObject {
 
     private func bindEngine() {
         engine.$state
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
                 guard let self else { return }
                 let previous = self.previousSimulationState
@@ -88,31 +106,58 @@ final class MainViewModel: ObservableObject {
                 // once 路线自然结束时也必须显式 clear，不能把末点粘在系统里。
                 if state == .idle,
                    previous == .running || previous == .paused {
+                    if self.showingSimulatedLocation {
+                        self.currentLocation = nil
+                        self.showingSimulatedLocation = false
+                    }
                     self.clearRemoteInjectionIfNeeded()
                 }
             }
             .store(in: &cancellables)
 
         engine.$progress
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] progress in
-                guard let p = progress else { return }
-                self?.currentLocation = p.point
-                self?.mapRegion.center = CLLocationCoordinate2D(
-                    latitude: p.point.lat,
-                    longitude: p.point.lon
-                )
+                guard let self, let p = progress, !self.isClearingLocation else { return }
+                self.showingSimulatedLocation = true
+                self.currentLocation = p.point
                 // 中国区 MapKit 的交互/搜索坐标按 GCJ-02 显示；DTX LocationSimulation
                 // 接收的是 CoreLocation/WGS-84。只在系统注入边界转换，UI 路线仍保持
                 // MapKit 坐标，否则标记、折线和跑道预览会反向偏移。
                 let systemPoint = CoordinateTransform.gcj02ToWgs84(p.point)
-                self?.injectionManager.updateLocation(latitude: systemPoint.lat,
-                                                      longitude: systemPoint.lon)
+                self.injectionManager.updateLocation(latitude: systemPoint.lat,
+                                                     longitude: systemPoint.lon)
             }
             .store(in: &cancellables)
     }
 
     private func bindInjectionManager() {
+        injectionManager.onInjectionInterrupted = { [weak self] in
+            guard let self else { return }
+            self.stoppedByInterruption = true
+            self.isInjectionStopping = true
+            if self.showingSimulatedLocation { self.currentLocation = nil }
+            if self.engine.state == .running { self.engine.pause() }
+        }
+        injectionManager.onLocationRestored = { [weak self] result in
+            guard let self else { return }
+            // 丢弃清除前按钮发起的定位请求，防止迟到的模拟坐标覆盖真实位置。
+            self.locateRequestID = nil
+            self.isLocating = false
+            if self.stoppedByInterruption {
+                self.engine.stop()
+                self.stoppedByInterruption = false
+                self.isInjectionStopping = false
+            }
+            self.showingSimulatedLocation = false
+            switch result {
+            case .success(let coordinate):
+                self.showSystemLocation(coordinate, recenter: self.trackSetupMode == .off)
+            case .failure:
+                self.currentLocation = nil
+                // 失败原因由注入管理器的 phase 订阅统一展示。
+            }
+        }
+
         // RemoteInjectionManager 是嵌套 ObservableObject；转发变化让状态 chip/UI 能刷新。
         injectionManager.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -132,12 +177,26 @@ final class MainViewModel: ObservableObject {
                 if self.simulationState == .running || self.simulationState == .paused {
                     self.engine.stop()
                 }
-                self.alertMessage = "系统定位注入失败：\(reason)\n请确认 LocalDevVPN 已连接后重试。"
+                self.alertMessage = reason
             }
             .store(in: &cancellables)
     }
 
     // MARK: - Map interactions
+
+    /// MapKit reports the visible region while the user pans or zooms.
+    func updateVisibleRegion(_ region: MKCoordinateRegion) {
+        mapRegion = region
+    }
+
+    func moveCamera(to region: MKCoordinateRegion) {
+        mapRegion = region
+        mapPosition = .region(region)
+    }
+
+    func moveCamera(to center: CLLocationCoordinate2D) {
+        moveCamera(to: MKCoordinateRegion(center: center, span: mapRegion.span))
+    }
 
     @Published var isLocating = false
     private let locationLocator = CurrentLocationLocator()
@@ -145,17 +204,18 @@ final class MainViewModel: ObservableObject {
     /// 「定位到当前位置」：一次性读取系统定位并把地图镜头移过去。
     /// 注入激活期间读到的是模拟坐标（与系统状态一致）。
     func locateToCurrentPosition() {
-        guard !isLocating else { return }
+        guard !isLocating, !isClearingLocation else { return }
+        let requestID = UUID()
+        locateRequestID = requestID
         isLocating = true
         locationLocator.request { [weak self] coordinate in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.locateRequestID == requestID else { return }
+                self.locateRequestID = nil
                 self.isLocating = false
                 if let coordinate {
-                    self.mapRegion = MKCoordinateRegion(
-                        center: coordinate,
-                        span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
-                    )
+                    self.showingSimulatedLocation = self.isRemoteInjectionActive
+                    self.showSystemLocation(coordinate)
                 } else {
                     self.alertMessage = "无法获取当前位置。请确认定位服务已开启，并允许本 App 使用定位（设置 → 隐私与安全性 → 定位服务）。"
                 }
@@ -163,7 +223,20 @@ final class MainViewModel: ObservableObject {
         }
     }
 
+    private func showSystemLocation(_ coordinate: CLLocationCoordinate2D, recenter: Bool = true) {
+        let point = CoordinateTransform.wgs84ToGcj02(
+            RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude)
+        )
+        currentLocation = point
+        guard recenter else { return }
+        moveCamera(to: MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: point.lat, longitude: point.lon),
+            span: MKCoordinateSpan(latitudeDelta: 0.005, longitudeDelta: 0.005)
+        ))
+    }
+
     func addMarker(at coordinate: CLLocationCoordinate2D) {
+        if trackSetupMode == .off { invalidateTrackRequests() }
         let point = RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude)
         markers.append(point)
         routePolyline.append(point)
@@ -171,17 +244,16 @@ final class MainViewModel: ObservableObject {
 
     /// 搜索选点：将地图镜头移动到目标坐标，并复用与地图点选完全相同的选点数据流
     func locateSearchedPlace(at coordinate: CLLocationCoordinate2D) {
-        mapRegion = MKCoordinateRegion(
+        moveCamera(to: MKCoordinateRegion(
             center: coordinate,
             span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
-        )
+        ))
         addMarker(at: coordinate)
     }
 
     func clearMarkers() {
         markers.removeAll()
         routePolyline.removeAll()
-        currentLocation = nil
     }
 
     func undoLastMarker() {
@@ -200,8 +272,12 @@ final class MainViewModel: ObservableObject {
 
     var isRemoteInjectionActive: Bool { injectionManager.m2LocationInjected }
 
+    var isClearingLocation: Bool {
+        isInjectionStopping || injectionManager.phase == .clearing
+    }
+
     var simulationControlsLocked: Bool {
-        isInjectionConnecting || isInjectionStopping
+        isInjectionConnecting || isClearingLocation
             || simulationState == .running || simulationState == .paused
     }
 
@@ -248,9 +324,18 @@ final class MainViewModel: ObservableObject {
         }
     }
 
-    func pauseSimulation() { engine.pause() }
-    func resumeSimulation() { engine.resume() }
+    func pauseSimulation() {
+        guard !isClearingLocation, engine.state == .running else { return }
+        engine.pause()
+    }
+
+    func resumeSimulation() {
+        guard !isClearingLocation, engine.state == .paused else { return }
+        engine.resume()
+    }
+
     func stopSimulation() {
+        guard !isClearingLocation else { return }
         // 先暂停游标，保留后台保活，等 stopLocationSimulation 送达并保持隧道
         // 3 秒后再彻底停止；避免用户点停止后立刻锁屏造成 clear 时序被挂起。
         if simulationState == .running {
@@ -266,19 +351,51 @@ final class MainViewModel: ObservableObject {
         }
     }
 
-    private func startRemoteInjection(at point: RoutePoint,
+    private func startRemoteInjection(at point: RoutePoint, trackRevision requestedRevision: UUID? = nil,
                                       onReady: @escaping @MainActor () -> Void) {
+        if requestedRevision == nil {
+            invalidateTrackRequests()
+        }
         isInjectionConnecting = true
         Task { @MainActor in
             defer { self.isInjectionConnecting = false }
+            let isCurrent: @MainActor () -> Bool = {
+                requestedRevision == nil || requestedRevision == self.trackRevision
+            }
             do {
                 let systemPoint = CoordinateTransform.gcj02ToWgs84(point)
-                try await self.injectionManager.startInjection(latitude: systemPoint.lat,
-                                                               longitude: systemPoint.lon)
-                onReady()
+                try await Self.completeStart(
+                    isCurrent: isCurrent,
+                    start: {
+                        try await self.injectionManager.startInjection(
+                            latitude: systemPoint.lat, longitude: systemPoint.lon,
+                            shouldApplyLocation: isCurrent
+                        )
+                    },
+                    clear: {
+                        self.isInjectionStopping = true
+                        await self.injectionManager.clearInjectedLocationAndWait()
+                        self.isInjectionStopping = false
+                    },
+                    onReady: onReady
+                )
             } catch {
-                self.alertMessage = "无法启动系统定位注入：\(String(describing: error))\n请先打开并连接 LocalDevVPN。"
+                guard isCurrent(), !(error is CancellationError) else { return }
+                self.alertMessage = "无法启动系统定位注入：\(String(describing: error))"
             }
+        }
+    }
+
+    /// A successful connection has already injected its first point. If the user
+    /// cancelled during the handshake, finish restoring the device before unlocking.
+    static func completeStart(isCurrent: () -> Bool, start: () async throws -> Void,
+                              clear: () async -> Void, onReady: () -> Void) async throws {
+        guard isCurrent() else { return }
+        try await start()
+        if isCurrent() {
+            onReady()
+        } else {
+            await clear()
         }
     }
 
@@ -296,13 +413,21 @@ final class MainViewModel: ObservableObject {
 
     func updateSpeed(_ speed: Float) {
         speedKmh = speed
-        engine.updateSpeed(speed)
     }
 
     // MARK: - Track setup (manual aiming / POI-assisted / fine-tuning)
 
+    @discardableResult
+    private func invalidateTrackRequests() -> UUID {
+        trackRevision = UUID()
+        if isAnalyzingTrackShape { isAnalyzingTrackShape = false }
+        if !trackCandidates.isEmpty { trackCandidates = [] }
+        return trackRevision
+    }
+
     /// 手动模式第一步：进入准星对准状态（不依赖 POI 搜索）
     func beginTrackAiming() {
+        invalidateTrackRequests()
         if simulationState == .running || simulationState == .paused {
             stopSimulation()
         }
@@ -313,10 +438,11 @@ final class MainViewModel: ObservableObject {
     /// 然后进入微调状态。识别失败（快照失败、无绿块等）完全回退到默认行为
     /// （方向按 trackOrientation 设置、周长 400、中心=地图中心），不阻塞流程。
     func generateTrackAtMapCenter() {
+        let revision = invalidateTrackRequests()
         let center = RoutePoint(lat: mapRegion.center.latitude, lon: mapRegion.center.longitude)
         isAnalyzingTrackShape = true
-        analyzeTrackShape(around: center, spanMeters: 220) { [weak self] estimate in
-            guard let self else { return }
+        analyzeTrack(center, 220) { [weak self] estimate in
+            guard let self, self.trackRevision == revision else { return }
             self.isAnalyzingTrackShape = false
             // 分析期间用户已取消对准：只收尾，不再进入微调
             guard self.trackSetupMode == .aiming else { return }
@@ -342,10 +468,11 @@ final class MainViewModel: ObservableObject {
 
     /// POI 自动检测（辅助手段）：唯一候选直接进微调；多个候选发布列表由用户选择
     func detectNearbyTrack() {
+        let revision = invalidateTrackRequests()
         let center = mapRegion.center
-        trackDetector.findNearbyTracks(around: center) { [weak self] result in
+        findTracks(center) { [weak self] result in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.trackRevision == revision else { return }
                 switch result {
                 case .candidates(let list):
                     if list.count == 1, let only = list.first {
@@ -364,7 +491,7 @@ final class MainViewModel: ObservableObject {
 
     /// 用户从候选列表中选定操场，进入微调
     func selectTrackCandidate(_ scored: ScoredTrackCandidate) {
-        trackCandidates = []
+        invalidateTrackRequests()
         beginTrackAdjust(center: scored.center, name: scored.name, moveMapToCenter: true)
         // 色值精修：修正 POI 坐标偏移（实测可达 200–400m），失败保持现状
         refineTrackShapeFromSnapshot(around: scored.center)
@@ -372,24 +499,27 @@ final class MainViewModel: ObservableObject {
 
     /// 取消候选选择
     func dismissTrackCandidates() {
-        trackCandidates = []
+        invalidateTrackRequests()
     }
 
     /// 位置微调：向正北/正东移动指定米数
     func nudgeTrack(northMeters: Double, eastMeters: Double) {
         guard let center = trackWorkingCenter else { return }
+        invalidateTrackRequests()
         trackWorkingCenter = TrackRoutePlanner.translated(center, northMeters: northMeters, eastMeters: eastMeters)
         regenerateTrackPreview()
     }
 
     /// 旋转微调：绕中心整体旋转
     func rotateTrack(byDegrees delta: Double) {
+        invalidateTrackRequests()
         trackRotationDegrees = (trackRotationDegrees + delta).truncatingRemainder(dividingBy: 360)
         regenerateTrackPreview()
     }
 
     /// 尺寸微调：按周长预设等比缩放（保持两直道 + 两半圆的标准比例）
     func setTrackPerimeter(_ meters: Double) {
+        invalidateTrackRequests()
         trackPerimeterMeters = meters
         // 起点偏移不能超出新周长
         trackStartOffsetMeters = min(trackStartOffsetMeters, meters)
@@ -398,12 +528,14 @@ final class MainViewModel: ObservableObject {
 
     /// 起点微调：回放起点沿跑道的弧长偏移（米）
     func setTrackStartOffset(_ meters: Double) {
+        invalidateTrackRequests()
         trackStartOffsetMeters = min(max(meters, 0), trackPerimeterMeters)
         regenerateTrackPreview()
     }
 
     /// 方向微调：顺时针 / 逆时针跑动（同一物理起点反向行进），并持久化偏好
     func setTrackClockwise(_ clockwise: Bool) {
+        invalidateTrackRequests()
         trackClockwise = clockwise
         settingsRepo.saveTrackClockwise(clockwise)
         regenerateTrackPreview()
@@ -413,7 +545,7 @@ final class MainViewModel: ObservableObject {
     func confirmTrackAndStart() {
         guard let center = trackWorkingCenter, trackPreview.count >= 2 else { return }
         guard !simulationControlsLocked else { return }
-        settingsRepo.saveTrack(name: trackName, center: center)
+        let revision = invalidateTrackRequests()
         let points = trackPreview
         let config = SimulationConfig(
             points: points,
@@ -422,19 +554,20 @@ final class MainViewModel: ObservableObject {
             updateIntervalMs: 250,
             routeProfile: .trackRunning
         )
-        startRemoteInjection(at: points[0]) { [weak self] in
-            self?.trackSetupMode = .off
-            self?.engine.startRoute(config: config)
+        startRemoteInjection(at: points[0], trackRevision: revision) { [weak self] in
+            guard let self else { return }
+            self.settingsRepo.saveTrack(name: self.trackName, center: center)
+            self.trackSetupMode = .off
+            self.engine.startRoute(config: config)
         }
     }
 
     /// 取消对准/微调，清除预览
     func cancelTrackSetup() {
+        invalidateTrackRequests()
         trackSetupMode = .off
         trackPreview = []
         trackWorkingCenter = nil
-        // 防御性复位：快照回调到达时会再次置 false（幂等，不会卡状态）
-        isAnalyzingTrackShape = false
     }
 
     private func beginTrackAdjust(
@@ -447,15 +580,16 @@ final class MainViewModel: ObservableObject {
         if simulationState == .running || simulationState == .paused {
             stopSimulation()
         }
-        trackName = name
+        workingTrackID = UUID()
+        trackName = savedTracksRepo.availableName(basedOn: name)
         trackWorkingCenter = center
         // 色值识别成功时覆盖方向/周长；nil = 现有默认（方向按设置、周长 400）
-        trackRotationDegrees = rotationOverride ?? ((trackOrientation == .vertical) ? 0 : 90)
+        trackRotationDegrees = rotationOverride ?? trackOrientation.rotationDegrees
         trackPerimeterMeters = perimeterOverride ?? 400
         trackStartOffsetMeters = 0
         regenerateTrackPreview()
         if moveMapToCenter {
-            mapRegion.center = CLLocationCoordinate2D(latitude: center.lat, longitude: center.lon)
+            moveCamera(to: CLLocationCoordinate2D(latitude: center.lat, longitude: center.lon))
         }
         trackSetupMode = .adjusting
     }
@@ -466,9 +600,10 @@ final class MainViewModel: ObservableObject {
     /// 成功后覆盖中心/方向/周长（修正 POI 坐标 200–400m 的偏移）；
     /// 失败或期间用户已退出微调则保持现状。
     private func refineTrackShapeFromSnapshot(around center: RoutePoint) {
+        let revision = trackRevision
         isAnalyzingTrackShape = true
-        analyzeTrackShape(around: center, spanMeters: 400) { [weak self] estimate in
-            guard let self else { return }
+        analyzeTrack(center, 400) { [weak self] estimate in
+            guard let self, self.trackRevision == revision else { return }
             self.isAnalyzingTrackShape = false
             // 仅在仍处于微调状态时应用精修结果（用户可能已取消或已开始模拟）
             guard let estimate, self.trackSetupMode == .adjusting else { return }
@@ -492,7 +627,7 @@ final class MainViewModel: ObservableObject {
     ///     157×73m + 余量）；POI 路径用 400m（容纳 POI 坐标偏移，绿块可能偏离
     ///     快照中心一二百米，同时避免把隔壁公园整个框进来）
     ///   - completion: 主线程回调；快照失败/无绿块时返回 nil（调用方走回退）
-    private func analyzeTrackShape(
+    private static func analyzeTrackShape(
         around center: RoutePoint,
         spanMeters: Double,
         completion: @escaping (TrackShapeEstimate?) -> Void
@@ -610,11 +745,12 @@ final class MainViewModel: ObservableObject {
 
     // MARK: - 跑道收藏（保存 / 载入 / 分享）
 
-    /// 把当前微调中的跑道参数存入收藏库（同名覆盖）
+    /// 同一次微调和后续载入编辑共用收藏 ID。
     func saveCurrentTrackToLibrary() {
         guard trackSetupMode == .adjusting, let center = trackWorkingCenter else { return }
         let name = trackName.isEmpty ? "未命名跑道" : trackName
-        savedTracksRepo.add(SavedTrack(
+        let saved = savedTracksRepo.add(SavedTrack(
+            id: workingTrackID,
             name: name,
             center: center,
             perimeterMeters: trackPerimeterMeters,
@@ -622,14 +758,16 @@ final class MainViewModel: ObservableObject {
             startOffsetMeters: trackStartOffsetMeters,
             clockwise: trackClockwise
         ))
-        alertMessage = "已保存跑道「\(name)」，可在「保存的路线」中载入或分享。"
+        alertMessage = saved ? "已保存跑道「\(name)」，可在「保存的路线」中载入或分享。" : "无法保存跑道「\(name)」，请检查存储空间后重试。"
     }
 
     /// 载入收藏的跑道：恢复全部生成参数并进入微调状态，地图移到跑道中心
     func loadSavedTrack(_ track: SavedTrack) {
+        invalidateTrackRequests()
         if simulationState == .running || simulationState == .paused {
             stopSimulation()
         }
+        workingTrackID = track.id
         trackName = track.name
         trackWorkingCenter = track.center
         trackRotationDegrees = track.rotationDegrees
@@ -637,7 +775,7 @@ final class MainViewModel: ObservableObject {
         trackStartOffsetMeters = min(track.startOffsetMeters, track.perimeterMeters)
         trackClockwise = track.clockwise
         regenerateTrackPreview()
-        mapRegion.center = CLLocationCoordinate2D(latitude: track.center.lat, longitude: track.center.lon)
+        moveCamera(to: CLLocationCoordinate2D(latitude: track.center.lat, longitude: track.center.lon))
         trackSetupMode = .adjusting
     }
 
@@ -652,8 +790,7 @@ final class MainViewModel: ObservableObject {
         )
         guard points.count >= 2 else { return nil }
         let gpx = GPXExporter.generateGPX(name: track.name, points: points, speedMs: speedKmh / 3.6)
-        let safeName = track.name.replacingOccurrences(of: " ", with: "_")
-        return GPXExporter.saveGPX(gpx, fileName: safeName)
+        return GPXExporter.saveGPX(gpx, fileName: track.exportFileName)
     }
 
     // MARK: - GPX export
@@ -690,7 +827,7 @@ final class MainViewModel: ObservableObject {
     func saveSettings() {
         settingsRepo.saveSpeed(speedKmh)
         settingsRepo.savePlaybackMode(playbackMode)
-        settingsRepo.savePoints(markers)
+        settingsRepo.saveRouteProfile(routeProfile)
         settingsRepo.saveTrackOrientation(trackOrientation)
         settingsRepo.saveTrackClockwise(trackClockwise)
     }
@@ -699,6 +836,7 @@ final class MainViewModel: ObservableObject {
         let s = settingsRepo.settings
         speedKmh = s.speedKmh
         playbackMode = s.playbackMode
+        routeProfile = s.routeProfile
         markers = s.points
         routePolyline = s.points
         trackName = s.trackName
@@ -706,10 +844,10 @@ final class MainViewModel: ObservableObject {
         trackClockwise = s.trackClockwise
         naturalRunEnabled = s.naturalRunEnabled
         if let center = s.trackCenter {
-            mapRegion.center = CLLocationCoordinate2D(
+            moveCamera(to: CLLocationCoordinate2D(
                 latitude: center.lat,
                 longitude: center.lon
-            )
+            ))
         }
     }
 }

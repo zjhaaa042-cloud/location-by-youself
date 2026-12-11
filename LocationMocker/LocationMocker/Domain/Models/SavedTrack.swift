@@ -15,6 +15,13 @@ struct SavedTrack: Codable, Equatable, Identifiable {
     var clockwise: Bool
     var createdAt: Date
 
+    var exportFileName: String {
+        let prefix = String(name.unicodeScalars.prefix(40))
+        let separators = CharacterSet(charactersIn: "/:").union(.controlCharacters)
+        let label = prefix.components(separatedBy: separators).joined(separator: "_")
+        return "\(label)-\(id.uuidString)"
+    }
+
     init(
         id: UUID = UUID(),
         name: String,

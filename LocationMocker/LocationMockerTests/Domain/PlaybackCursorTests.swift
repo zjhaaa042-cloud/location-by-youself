@@ -75,4 +75,25 @@ final class PlaybackCursorTests: XCTestCase {
         cursor.reset()
         XCTAssertEqual(cursor.next()?.point.lat, 0, "After reset, should start from beginning")
     }
+
+    func testSpeedChangesKeepProgressAndEmitOnceEndpoint() {
+        let cursor = PlaybackCursor(samples: makeSamples(count: 6), mode: .once)
+        XCTAssertEqual(cursor.next()?.point.lat, 0)
+        XCTAssertEqual(cursor.next()?.point.lat, 1)
+        XCTAssertEqual(cursor.next(atRate: 0.5)?.point.lat, 1.5)
+        XCTAssertEqual(cursor.next(atRate: 2)?.point.lat, 3.5)
+        XCTAssertEqual(cursor.next(atRate: 2)?.point.lat, 5)
+        XCTAssertNil(cursor.next())
+    }
+
+    func testChangedSpeedAtLoopAndPingPongBoundaries() {
+        let loop = PlaybackCursor(samples: makeSamples(count: 3), mode: .loop)
+        XCTAssertEqual(loop.next()?.point.lat, 0)
+        XCTAssertEqual(loop.next(atRate: 3)?.point.lat, 2)
+        XCTAssertEqual(loop.next(atRate: 0.5)?.point.lat, 0)
+        let pingPong = PlaybackCursor(samples: makeSamples(count: 3), mode: .pingPong)
+        XCTAssertEqual(pingPong.next()?.point.lat, 0)
+        XCTAssertEqual(pingPong.next(atRate: 3)?.point.lat, 2)
+        XCTAssertEqual(pingPong.next(atRate: 0.5)?.point.lat, 1.5)
+    }
 }

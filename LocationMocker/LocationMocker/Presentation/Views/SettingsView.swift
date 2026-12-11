@@ -60,7 +60,7 @@ struct SettingsView: View {
                         HStack {
                             Image(systemName: "lock.shield.fill")
                                 .foregroundColor(.orange)
-                            Text("设备未越狱，全局注入不可用")
+                            Text("此设备使用 LocalDevVPN 和开发者配对进行系统定位模拟")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -84,7 +84,7 @@ struct SettingsView: View {
                         Text("1.0.0 (iOS)")
                             .foregroundColor(.secondary)
                     }
-                    Text("iOS 位置模拟开发工具\n普通模式: 地图可视化 + GPX 导出\n越狱模式: 全局 CoreLocation 注入")
+                    Text("iOS 位置模拟开发工具\n普通模式: 系统定位模拟、路线回放和 GPX 导出\n越狱模式: 全局 CoreLocation 注入")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

@@ -1,4 +1,5 @@
 import XCTest
+import CoreLocation
 @testable import LocationMocker
 
 /// M2 线格式金样测试：Swift 编码器输出必须与 pymobiledevice3 逐字节一致。
@@ -48,6 +49,58 @@ final class M2WireFormatTests: XCTestCase {
         XCTAssertEqual(RemoteXPCClient.readLE32(later, 16), 19)
         XCTAssertEqual(later[0..<16], Data(DTXGoldenVectors.dtxStop)[0..<16])
         XCTAssertEqual(later[20...], Data(DTXGoldenVectors.dtxStop)[20...])
+    }
+
+    func testStopOnClosedTransportReportsFailure() {
+        let tcp = UserspaceTCP(readPacket: { _ in nil }, writePacket: { _ in },
+                               clientIPv6: "::1", serverIPv6: "::1", log: { _ in })
+        let client = DTXClient(tcp: tcp, log: { _ in XCTFail("停止命令未发送") })
+        XCTAssertThrowsError(try client.stopLocation())
+    }
+
+    func testRestorationRequiresFreshNonSimulatedLocation() {
+        let stoppedAt = Date()
+        let point = CLLocationCoordinate2D(latitude: 30, longitude: 120)
+        func sample(_ timestamp: Date, simulated: Bool, accuracy: Double = 5) -> CLLocation {
+            let source = CLLocationSourceInformation(softwareSimulationState: simulated, andExternalAccessoryState: false)
+            return CLLocation(coordinate: point, altitude: 0, horizontalAccuracy: accuracy, verticalAccuracy: 5,
+                              course: 0, courseAccuracy: 0, speed: 0, speedAccuracy: 0,
+                              timestamp: timestamp, sourceInfo: source)
+        }
+        func accepts(_ location: CLLocation) -> Bool {
+            LocationVerifier.accepts(location, since: stoppedAt, requireDeviceLocation: true)
+        }
+
+        XCTAssertTrue(accepts(sample(stoppedAt, simulated: false)))
+        XCTAssertFalse(accepts(sample(stoppedAt.addingTimeInterval(-1), simulated: false)))
+        XCTAssertFalse(accepts(sample(stoppedAt, simulated: true)))
+        XCTAssertFalse(accepts(sample(stoppedAt, simulated: false, accuracy: -1)))
+        final class LocationWithoutSource: CLLocation, @unchecked Sendable {
+            override var sourceInformation: CLLocationSourceInformation? { nil }
+        }
+        let unknownSource = LocationWithoutSource(coordinate: point, altitude: 0, horizontalAccuracy: 5,
+                                       verticalAccuracy: 5, timestamp: stoppedAt)
+        XCTAssertFalse(accepts(unknownSource))
+    }
+
+    func testClearanceDistinguishesTransportFailureFromObservedLocation() throws {
+        let point = CLLocationCoordinate2D(latitude: 30, longitude: 120)
+        let recovered = RemoteInjectionManager.Clearance(sendError: "断线", coordinate: point, reason: "")
+        XCTAssertEqual(try recovered.location.get().latitude, point.latitude)
+        guard case .failed(let detail) = recovered.finalPhase(interruption: "路线中断") else {
+            return XCTFail("断线不能报告顺利停止")
+        }
+        XCTAssertTrue(detail.contains("路线中断"))
+        XCTAssertTrue(detail.contains("已确认系统恢复实际位置"))
+
+        let unconfirmed = RemoteInjectionManager.Clearance(sendError: nil, coordinate: nil, reason: "权限拒绝")
+        XCTAssertThrowsError(try unconfirmed.location.get())
+        guard case .failed(let message) = unconfirmed.finalPhase(interruption: nil) else {
+            return XCTFail("收到停止应答也必须验证系统回读")
+        }
+        XCTAssertTrue(message.contains("尚未确认"))
+        let normal = RemoteInjectionManager.Clearance(sendError: nil, coordinate: point, reason: "")
+        XCTAssertEqual(normal.finalPhase(interruption: nil), .idle)
     }
 
     /// double 归档：1.0 应与模板完全一致；其他值仅 8 字节大端位不同。

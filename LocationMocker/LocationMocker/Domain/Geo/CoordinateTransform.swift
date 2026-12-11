@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 enum CoordinateTransform {
     private static let semiMajorAxis = 6_378_245.0
@@ -7,8 +7,11 @@ enum CoordinateTransform {
     private static let inverseTolerance = 0.0000001
 
     static func wgs84ToGcj02(_ point: RoutePoint) -> RoutePoint {
-        guard !point.isOutsideChina else { return point }
+        guard usesGCJ02(point) else { return point }
+        return applyOffset(to: point)
+    }
 
+    private static func applyOffset(to point: RoutePoint) -> RoutePoint {
         let dLat = transformLat(point.lon - 105, point.lat - 35)
         let dLon = transformLon(point.lon - 105, point.lat - 35)
         let radLat = point.lat / 180 * .pi
@@ -24,7 +27,7 @@ enum CoordinateTransform {
     }
 
     static func gcj02ToWgs84(_ point: RoutePoint) -> RoutePoint {
-        guard !point.isOutsideChina else { return point }
+        guard usesGCJ02(point) else { return point }
 
         var minLat = point.lat - inverseSearchDelta
         var maxLat = point.lat + inverseSearchDelta
@@ -37,7 +40,7 @@ enum CoordinateTransform {
                 lat: (minLat + maxLat) / 2,
                 lon: (minLon + maxLon) / 2
             )
-            let transformed = wgs84ToGcj02(candidate)
+            let transformed = applyOffset(to: candidate)
             let latError = transformed.lat - point.lat
             let lonError = transformed.lon - point.lon
 
@@ -65,10 +68,27 @@ enum CoordinateTransform {
         result += (150 * sin(x / 12 * .pi) + 300 * sin(x / 30 * .pi)) * 2 / 3
         return result
     }
-}
+    // Natural Earth 1:10m v5.1.2, public domain. The bundled geometry is the CHN
+    // feature in ne_10m_admin_0_countries. It includes Hainan and coastal islands.
+    // https://github.com/nvkelso/natural-earth-vector/tree/v5.1.2/geojson
+    private static let mainlandPath: CGPath = {
+        struct MultiPolygon: Decodable {
+            let coordinates: [[[[Double]]]]
+        }
+        let path = CGMutablePath()
+        guard let data = NSDataAsset(name: "MainlandBoundary")?.data,
+              let shape = try? JSONDecoder().decode(MultiPolygon.self, from: data) else { return path }
+        for polygon in shape.coordinates {
+            for ring in polygon {
+                let points = ring.map { CGPoint(x: $0[0], y: $0[1]) }
+                path.addLines(between: points)
+                path.closeSubpath()
+            }
+        }
+        return path
+    }()
 
-private extension RoutePoint {
-    var isOutsideChina: Bool {
-        lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271
+    private static func usesGCJ02(_ point: RoutePoint) -> Bool {
+        mainlandPath.contains(CGPoint(x: point.lon, y: point.lat), using: .evenOdd)
     }
 }
