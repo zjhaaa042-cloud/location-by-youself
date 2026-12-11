@@ -334,7 +334,7 @@ struct ContentView: View {
 
     private var statusColor: Color {
         switch viewModel.simulationState {
-        case .idle:     return .gray
+        case .idle:     return viewModel.isHoldingDiagnosticLocation ? .purple : .gray
         case .ready:    return .blue
         case .running:  return .green
         case .paused:   return .orange
@@ -344,7 +344,7 @@ struct ContentView: View {
 
     private var statusText: String {
         switch viewModel.simulationState {
-        case .idle:     return "空闲"
+        case .idle:     return viewModel.isHoldingDiagnosticLocation ? "定点中" : "空闲"
         case .ready:    return "就绪"
         case .running:  return "运行中"
         case .paused:   return "已暂停"

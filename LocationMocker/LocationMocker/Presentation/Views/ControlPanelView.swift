@@ -6,14 +6,13 @@ struct ControlPanelView: View {
     @State private var showSettings = false
     @State private var showSaved = false
     @State private var showDiagnostic = false
-    @State private var speedSlider: Float = 8.5
 
     var body: some View {
         VStack(spacing: 12) {
             if viewModel.isInjectionConnecting || viewModel.isClearingLocation {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(viewModel.isClearingLocation ? "正在确认真实位置…" : "正在建立手机独立注入链路…")
+                    Text(viewModel.isClearingLocation ? "正在确认真实位置…" : "正在启动位置模拟…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -22,12 +21,11 @@ struct ControlPanelView: View {
 
             // Main action buttons
             mainActions
-                .disabled(viewModel.isClearingLocation)
+                .disabled(viewModel.isInjectionConnecting || viewModel.isClearingLocation)
 
-            // Speed slider (visible during running)
-            if viewModel.simulationState == .running || viewModel.simulationState == .paused {
+            if viewModel.showsSimulationControls {
                 speedControl
-                    .disabled(viewModel.isClearingLocation)
+                    .disabled(viewModel.isInjectionConnecting || viewModel.isClearingLocation)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -124,7 +122,7 @@ struct ControlPanelView: View {
             }
 
             // Stop
-            if viewModel.simulationState == .running || viewModel.simulationState == .paused {
+            if viewModel.showsSimulationControls {
                 actionButton(title: "停止", icon: "stop.circle.fill", color: .red) {
                     viewModel.stopSimulation()
                 }
@@ -133,21 +131,25 @@ struct ControlPanelView: View {
     }
 
     private var speedControl: some View {
-        VStack(spacing: 8) {
+        // 跑道和自然跑步的基础速度由 NaturalRunCursor 限制在 6...12 km/h。
+        let naturalRun = viewModel.engine.isNaturalRun
+        let range: ClosedRange<Float> = naturalRun ? 6...12 : 5...12
+        let speed = min(max(viewModel.speedKmh, range.lowerBound), range.upperBound)
+        return VStack(spacing: 8) {
             HStack {
-                Text("速度")
+                Text(viewModel.isHoldingDiagnosticLocation ? "路线 / 跑道预设速度" : "速度")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer()
-                Text(String(format: "%.1f km/h", viewModel.speedKmh))
+                Text(String(format: "%.1f km/h", naturalRun ? speed : viewModel.speedKmh))
                     .font(.caption2)
                     .monospacedDigit()
                     .foregroundColor(.secondary)
             }
             Slider(value: Binding(
-                get: { viewModel.speedKmh },
+                get: { speed },
                 set: { viewModel.updateSpeed($0) }
-            ), in: 6...12, step: 0.1) {
+            ), in: range, step: 0.1) {
                 Text("速度")
             }
             .tint(.blue)

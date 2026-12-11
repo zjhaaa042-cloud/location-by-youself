@@ -30,7 +30,7 @@ final class DTXClient {
     }
 
     private let tcp: UserspaceTCP
-    private let log: (String) -> Void
+    private var log: (String) -> Void
     /// DTX 的消息标识必须在同一连接内单调递增。诊断版只发过一次坐标，
     /// 因而一直写死为 3；路线/跑道连续注入时必须逐包递增。
     private var nextMessageIdentifier: UInt32 = 3
@@ -38,6 +38,11 @@ final class DTXClient {
     init(tcp: UserspaceTCP, log: @escaping (String) -> Void) {
         self.tcp = tcp
         self.log = log
+    }
+
+    /// 诊断连接交给连续定位前停用逐包日志。
+    func disableLogging() {
+        log = { _ in }
     }
 
     // MARK: - 协议步骤

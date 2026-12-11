@@ -131,6 +131,16 @@ final class MainViewModel: ObservableObject {
     }
 
     private func bindInjectionManager() {
+        injectionManager.$diagnosticLocation
+            .compactMap { $0 }
+            .sink { [weak self] location in
+                guard let self else { return }
+                self.showSimulatedPoint(CoordinateTransform.wgs84ToGcj02(
+                    RoutePoint(lat: location.latitude, lon: location.longitude)
+                ))
+            }
+            .store(in: &cancellables)
+
         injectionManager.onInjectionInterrupted = { [weak self] in
             guard let self else { return }
             self.stoppedByInterruption = true
@@ -235,6 +245,14 @@ final class MainViewModel: ObservableObject {
         ))
     }
 
+    private func showSimulatedPoint(_ point: RoutePoint) {
+        // 丢弃切换前发起的定位请求，保留用户当前的地图视野和路线标记。
+        locateRequestID = nil
+        isLocating = false
+        showingSimulatedLocation = true
+        currentLocation = point
+    }
+
     func addMarker(at coordinate: CLLocationCoordinate2D) {
         if trackSetupMode == .off { invalidateTrackRequests() }
         let point = RoutePoint(lat: coordinate.latitude, lon: coordinate.longitude)
@@ -272,12 +290,18 @@ final class MainViewModel: ObservableObject {
 
     var isRemoteInjectionActive: Bool { injectionManager.m2LocationInjected }
 
+    var isHoldingDiagnosticLocation: Bool { injectionManager.diagnosticLocation != nil }
+
+    var showsSimulationControls: Bool {
+        isHoldingDiagnosticLocation || simulationState == .running || simulationState == .paused
+    }
+
     var isClearingLocation: Bool {
         isInjectionStopping || injectionManager.phase == .clearing
     }
 
     var simulationControlsLocked: Bool {
-        isInjectionConnecting || isClearingLocation
+        isInjectionConnecting || isClearingLocation || injectionManager.phase.isRunning
             || simulationState == .running || simulationState == .paused
     }
 
@@ -335,7 +359,7 @@ final class MainViewModel: ObservableObject {
     }
 
     func stopSimulation() {
-        guard !isClearingLocation else { return }
+        guard !isInjectionConnecting, !isClearingLocation else { return }
         // 先暂停游标，保留后台保活，等 stopLocationSimulation 送达并保持隧道
         // 3 秒后再彻底停止；避免用户点停止后立刻锁屏造成 clear 时序被挂起。
         if simulationState == .running {
@@ -377,7 +401,10 @@ final class MainViewModel: ObservableObject {
                         await self.injectionManager.clearInjectedLocationAndWait()
                         self.isInjectionStopping = false
                     },
-                    onReady: onReady
+                    onReady: {
+                        self.showSimulatedPoint(point)
+                        onReady()
+                    }
                 )
             } catch {
                 guard isCurrent(), !(error is CancellationError) else { return }

@@ -98,6 +98,8 @@ final class RemoteInjectionManager: ObservableObject {
     private var locationUpdatePump: DTXLocationUpdatePump?
     /// M2：定位注入是否成功（驱动"清除模拟定位"按钮）。
     @Published private(set) var m2LocationInjected = false
+    /// 诊断成功后保留测试点，直到用户启动模拟或清除定位。
+    @Published private(set) var diagnosticLocation: CLLocationCoordinate2D?
     /// M2 终验：经 CoreLocation 读回系统级坐标的一次性验证器。
     private let locationVerifier = LocationVerifier()
     private var clearingTask: Task<Clearance, Never>?
@@ -112,58 +114,47 @@ final class RemoteInjectionManager: ObservableObject {
     // MARK: - 入口
 
     func startDiagnostic() {
-        guard !phase.isRunning else { return }
+        guard !phase.isRunning, !m2LocationInjected else { return }
         Task {
             do {
                 try await startInjection(latitude: 39.9042, longitude: 116.4074,
-                                         verboseProtocol: true)
+                                         isDiagnostic: true)
             } catch {
                 // startInjection 已记录并发布失败状态。
             }
         }
     }
 
-    /// 主功能入口：建立 M2 会话并注入首个坐标。返回时 LocationSimulation 通道
-    /// 已可复用，后续路线 tick 直接调用 updateLocation。
+    /// 诊断建立的通道可交给一次模拟。等设备确认新起点后，才开始推送路线。
     @discardableResult
     func startInjection(latitude: Double, longitude: Double,
-                        verboseProtocol: Bool = false,
+                        isDiagnostic: Bool = false,
                         shouldApplyLocation: @escaping @MainActor () -> Bool = { true }) async throws -> Task<Bool, Never> {
         guard shouldApplyLocation() else { throw CancellationError() }
-        guard clearingTask == nil, !phase.isRunning, !m2LocationInjected else {
+        guard clearingTask == nil, !phase.isRunning,
+              !m2LocationInjected || (diagnosticLocation != nil && !isDiagnostic) else {
             throw NSError(domain: "RemoteInjection", code: 20,
-                          userInfo: [NSLocalizedDescriptionKey: "注入链路正在连接，请稍候"])
+                          userInfo: [NSLocalizedDescriptionKey: "注入链路正在使用中"])
         }
 
+        // 切换起点时也换验证标识，防止旧测试点的回读覆盖新位置的状态。
         let newSession = UUID()
         sessionID = newSession
         injectionIssuedAt = nil
-        // 全局忽略 SIGPIPE：任何遗留裸 socket 写入对端已关连接时不杀进程
-        signal(SIGPIPE, SIG_IGN)
-        logs = []
-        resetLogFile()
-        log("开始 M2 独立注入（模式：\(loopbackMode.rawValue)）")
-        log(PairingIdentity.inspectBundledLockdownRecord())
-
         do {
-            switch loopbackMode {
-            case .directLoopback:
-                try await runHandshake(targetLat: latitude, targetLon: longitude,
-                                       verboseProtocol: verboseProtocol, shouldApplyLocation: shouldApplyLocation)
-            case .selfTunnel:
-                #if targetEnvironment(simulator)
-                log("模拟器不支持 NetworkExtension 回环隧道")
-                throw NSError(domain: "RemoteInjection", code: 21,
-                              userInfo: [NSLocalizedDescriptionKey: "模拟器环境不支持"])
-                #else
-                phase = .installingTunnel
-                log("提示：自建隧道需要 Network Extensions 签名（付费开发者账号）")
-                try await ensureTunnelRunning()
-                try await runHandshake(targetLat: latitude, targetLon: longitude,
-                                       verboseProtocol: verboseProtocol, shouldApplyLocation: shouldApplyLocation)
-                #endif
+            if let pump = locationUpdatePump {
+                diagnosticLocation = nil
+                log("复用诊断连接，切换到模拟起点")
+                injectionIssuedAt = Date()
+                try await pump.setStartLocation(latitude: latitude, longitude: longitude)
+            } else {
+                try await connectAndInject(latitude: latitude, longitude: longitude,
+                                           verboseProtocol: isDiagnostic, shouldApplyLocation: shouldApplyLocation)
             }
             guard sessionID == newSession, let issuedAt = injectionIssuedAt else { throw CancellationError() }
+            if isDiagnostic {
+                diagnosticLocation = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            }
             phase = .accepted("设备已接受注入命令，等待系统定位回读")
             return Task { @MainActor in
                 guard self.sessionID == newSession else { return false }
@@ -187,7 +178,7 @@ final class RemoteInjectionManager: ObservableObject {
         } catch {
             guard sessionID == newSession else { throw error }
             if m2LocationInjected {
-                _ = await clearSession(interruptedBy: "模拟定位验证失败：\(error.localizedDescription)")
+                _ = await clearSession(interruptedBy: "启动模拟定位失败：\(error.localizedDescription)")
                 throw error
             }
             sessionID = nil
@@ -248,6 +239,29 @@ final class RemoteInjectionManager: ObservableObject {
     }
 
     // MARK: - 隧道
+
+    private func connectAndInject(latitude: Double, longitude: Double, verboseProtocol: Bool,
+                                  shouldApplyLocation: @escaping @MainActor () -> Bool) async throws {
+        signal(SIGPIPE, SIG_IGN)
+        logs = []
+        resetLogFile()
+        log("开始 M2 独立注入（模式：\(loopbackMode.rawValue)）")
+        log(PairingIdentity.inspectBundledLockdownRecord())
+
+        if loopbackMode == .selfTunnel {
+            #if targetEnvironment(simulator)
+            log("模拟器不支持 NetworkExtension 回环隧道")
+            throw NSError(domain: "RemoteInjection", code: 21,
+                          userInfo: [NSLocalizedDescriptionKey: "模拟器环境不支持"])
+            #else
+            phase = .installingTunnel
+            log("提示：自建隧道需要 Network Extensions 签名（付费开发者账号）")
+            try await ensureTunnelRunning()
+            #endif
+        }
+        try await runHandshake(targetLat: latitude, targetLon: longitude,
+                               verboseProtocol: verboseProtocol, shouldApplyLocation: shouldApplyLocation)
+    }
 
     private func ensureTunnelRunning() async throws {
         log("查找/创建隧道配置（\(tunnelBundleID)）")
@@ -458,6 +472,7 @@ final class RemoteInjectionManager: ObservableObject {
                 log("M2-5 注入坐标 \(targetLat), \(targetLon)…")
                 let issuedAt = Date()
                 try dtx.setLocation(latitude: targetLat, longitude: targetLon)
+                dtx.disableLogging()
                 log("🎉 M2 定位注入成功：\(targetLat), \(targetLon)")
                 await MainActor.run {
                     self?.injectionIssuedAt = issuedAt
@@ -531,6 +546,7 @@ final class RemoteInjectionManager: ObservableObject {
         guard let pump = locationUpdatePump else { return nil }
         sessionID = nil
         phase = .clearing
+        diagnosticLocation = nil
         locationUpdatePump = nil
         m2LocationInjected = false
         if let interruption { log(interruption) }
@@ -662,6 +678,23 @@ private final class DTXLocationUpdatePump: @unchecked Sendable {
         self.onError = onError
     }
 
+    /// 首点需要等待设备确认，不能像后续的定时更新一样被下一个坐标合并。
+    func setStartLocation(latitude: Double, longitude: Double) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            defer { lock.unlock() }
+            guard !stopping else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            queue.async {
+                continuation.resume(with: Result {
+                    try self.dtx.setLocation(latitude: latitude, longitude: longitude, timeout: 3)
+                })
+            }
+        }
+    }
+
     func submit(latitude: Double, longitude: Double) {
         lock.lock()
         guard !stopping else {
@@ -713,8 +746,8 @@ private final class DTXLocationUpdatePump: @unchecked Sendable {
             stopping = true
             pending = nil
             lock.unlock()
-            queue.async { [dtx] in
-                continuation.resume(with: Result { try dtx.stopLocation() })
+            queue.async {
+                continuation.resume(with: Result { try self.dtx.stopLocation() })
             }
         }
     }

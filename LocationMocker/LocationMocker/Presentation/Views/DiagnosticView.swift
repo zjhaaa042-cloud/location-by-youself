@@ -17,20 +17,11 @@ struct DiagnosticView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") {
-                        if manager.m2LocationInjected {
-                            Task {
-                                await manager.clearInjectedLocationAndWait()
-                                if manager.phase == .idle { dismiss() }
-                            }
-                        } else {
-                            dismiss()
-                        }
-                    }
-                    .disabled(manager.phase.isRunning)
+                    Button("关闭") { dismiss() }
+                        .disabled(manager.phase.isRunning)
                 }
             }
-            .interactiveDismissDisabled(manager.phase.isRunning || manager.m2LocationInjected)
+            .interactiveDismissDisabled(manager.phase.isRunning)
             .onAppear {
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("-verifyIndependentInjection") {
@@ -74,7 +65,7 @@ struct DiagnosticView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(manager.phase.isRunning)
+            .disabled(manager.phase.isRunning || manager.m2LocationInjected)
 
             if manager.loopbackMode == .directLoopback {
                 Text("请先在 LocalDevVPN 中开启回环隧道，再开始诊断。")
@@ -82,7 +73,7 @@ struct DiagnosticView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Text("诊断会临时把系统位置设在北京。关闭诊断时会发送清除命令。")
+            Text("诊断会将位置设在北京。关闭后保持定位，可回到地图调速、启动路线或跑道。点「停止」或「清除定位」恢复真实位置。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -103,6 +94,7 @@ struct DiagnosticView: View {
                         Label("清除定位", systemImage: "location.slash")
                     }
                     .buttonStyle(.bordered)
+                    .disabled(manager.phase.isRunning)
                 }
 
                 if manager.phase.isRunning {

@@ -18,6 +18,7 @@ final class SimulationEngine: ObservableObject {
     private let keepAlive = BackgroundKeepAlive()
 
     var currentPoint: RoutePoint? { progress?.point }
+    var isNaturalRun: Bool { naturalCursor != nil }
 
     /// 后台保活是否激活（供 UI 显示保活状态指示）
     var isKeepAliveActive: Bool { keepAlive.isActive }
