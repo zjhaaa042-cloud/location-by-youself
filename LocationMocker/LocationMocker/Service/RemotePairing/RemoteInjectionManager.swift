@@ -103,6 +103,8 @@ final class RemoteInjectionManager: ObservableObject {
     /// M2 终验：经 CoreLocation 读回系统级坐标的一次性验证器。
     private let locationVerifier = LocationVerifier()
     private var clearingTask: Task<Clearance, Never>?
+    private var unconfirmedStopTime: Date?
+    private var isStartingInjection = false
     private var sessionID: UUID?
     private var injectionIssuedAt: Date?
 
@@ -125,33 +127,35 @@ final class RemoteInjectionManager: ObservableObject {
         }
     }
 
-    /// 诊断建立的通道可交给一次模拟。等设备确认新起点后，才开始推送路线。
+    /// 首次建立通道，之后可在同一通道切换模拟。等设备确认新起点后再发送路线坐标。
     @discardableResult
     func startInjection(latitude: Double, longitude: Double,
                         isDiagnostic: Bool = false,
                         shouldApplyLocation: @escaping @MainActor () -> Bool = { true }) async throws -> Task<Bool, Never> {
         guard shouldApplyLocation() else { throw CancellationError() }
-        guard clearingTask == nil, !phase.isRunning,
-              !m2LocationInjected || (diagnosticLocation != nil && !isDiagnostic) else {
+        guard !isStartingInjection, clearingTask == nil, !phase.isRunning,
+              !(isDiagnostic && m2LocationInjected) else {
             throw NSError(domain: "RemoteInjection", code: 20,
                           userInfo: [NSLocalizedDescriptionKey: "注入链路正在使用中"])
         }
 
-        // 切换起点时也换验证标识，防止旧测试点的回读覆盖新位置的状态。
+        isStartingInjection = true
+        defer { isStartingInjection = false }
+        // 同一通道切换起点也需要新的验证标识。
         let newSession = UUID()
         sessionID = newSession
         injectionIssuedAt = nil
         do {
             if let pump = locationUpdatePump {
                 diagnosticLocation = nil
-                log("复用诊断连接，切换到模拟起点")
-                injectionIssuedAt = Date()
-                try await pump.setStartLocation(latitude: latitude, longitude: longitude)
+                log("复用现有注入连接，切换到模拟起点")
+                injectionIssuedAt = try await pump.setStartLocation(latitude: latitude, longitude: longitude)
             } else {
                 try await connectAndInject(latitude: latitude, longitude: longitude,
                                            verboseProtocol: isDiagnostic, shouldApplyLocation: shouldApplyLocation)
             }
             guard sessionID == newSession, let issuedAt = injectionIssuedAt else { throw CancellationError() }
+            unconfirmedStopTime = nil
             if isDiagnostic {
                 diagnosticLocation = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
             }
@@ -225,6 +229,7 @@ final class RemoteInjectionManager: ObservableObject {
 
     /// 路线/跑道游标推送。写入在专用串行队列执行，调用方不会被 DTX 回复等待阻塞。
     func updateLocation(latitude: Double, longitude: Double) {
+        guard !isStartingInjection else { return }
         locationUpdatePump?.submit(latitude: latitude, longitude: longitude)
     }
 
@@ -258,7 +263,14 @@ final class RemoteInjectionManager: ObservableObject {
             log("提示：自建隧道需要 Network Extensions 签名（付费开发者账号）")
             try await ensureTunnelRunning()
             #endif
+        } else {
+            phase = .startingTunnel
+            try await LocalDevVPNGuide.ensureConnected(to: rppHost, isCurrent: shouldApplyLocation) {
+                log("请求 LocalDevVPN 连接并返回本 App")
+            }
+            log("本机开发服务的回环路由已就绪")
         }
+        guard shouldApplyLocation() else { throw CancellationError() }
         try await runHandshake(targetLat: latitude, targetLon: longitude,
                                verboseProtocol: verboseProtocol, shouldApplyLocation: shouldApplyLocation)
     }
@@ -541,6 +553,20 @@ final class RemoteInjectionManager: ObservableObject {
         await clearSession(interruptedBy: nil)
     }
 
+    /// 上次清除尚未确认时，「定位」继续核对来源和时间，避免显示缓存的模拟位置。
+    func retryUnconfirmedRestoration() -> Bool {
+        guard let timestamp = unconfirmedStopTime, !phase.isRunning, !m2LocationInjected else { return false }
+        phase = .clearing
+        locationVerifier.verify(stopTime: { timestamp }) { [weak self] coordinate, reason in
+            guard let self else { return }
+            let outcome = Clearance(sendError: nil, coordinate: coordinate, reason: reason)
+            if coordinate != nil { self.unconfirmedStopTime = nil }
+            self.phase = outcome.finalPhase(interruption: nil)
+            self.onLocationRestored?(outcome.location)
+        }
+        return true
+    }
+
     private func clearSession(interruptedBy interruption: String?) async -> Clearance? {
         if let clearingTask { return await clearingTask.value }
         guard let pump = locationUpdatePump else { return nil }
@@ -555,7 +581,13 @@ final class RemoteInjectionManager: ObservableObject {
             self.clearingTask = nil
             let phase = outcome.finalPhase(interruption: interruption)
             if case .failed(let detail) = phase { self.log(detail) }
-            if case .success = outcome.location { self.log("已读回新的非模拟定位") }
+            switch outcome.location {
+            case .success:
+                self.unconfirmedStopTime = nil
+                self.log("已读回新的非模拟定位")
+            case .failure:
+                self.unconfirmedStopTime = pump.stopTime
+            }
             self.phase = phase
             self.onLocationRestored?(outcome.location)
             return outcome
@@ -566,6 +598,17 @@ final class RemoteInjectionManager: ObservableObject {
     }
 
     private func stopAndVerifyRestoration(pump: DTXLocationUpdatePump) async -> Clearance {
+        // 在发出停止请求时就监听，避免错过保留隧道的三秒内送达的第一条真实定位。
+        async let sendError = stopAndClose(pump: pump)
+        let (coordinate, reason) = await withCheckedContinuation { continuation in
+            locationVerifier.verify(stopTime: { pump.stopTime }) { coordinate, reason in
+                continuation.resume(returning: (coordinate, reason))
+            }
+        }
+        return await Clearance(sendError: sendError, coordinate: coordinate, reason: reason)
+    }
+
+    private func stopAndClose(pump: DTXLocationUpdatePump) async -> String? {
         let sendError: String?
         do {
             try await pump.stop()
@@ -573,18 +616,13 @@ final class RemoteInjectionManager: ObservableObject {
         } catch {
             sendError = String(describing: error)
         }
-        let stoppedAt = Date()
         if sendError == nil {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             log("停止命令已发送")
         }
         closeInjectionSession()
-        log("M2 隧道已关闭，正在确认系统实际位置")
-        return await withCheckedContinuation { continuation in
-            locationVerifier.verify(minimumTimestamp: stoppedAt, requireDeviceLocation: true) { coordinate, reason in
-                continuation.resume(returning: Clearance(sendError: sendError, coordinate: coordinate, reason: reason))
-            }
-        }
+        log("M2 隧道已关闭")
+        return sendError
     }
 
     private func closeInjectionSession() {
@@ -672,24 +710,28 @@ private final class DTXLocationUpdatePump: @unchecked Sendable {
     private var pending: (latitude: Double, longitude: Double)?
     private var drainScheduled = false
     private var stopping = false
+    private var stopIssuedAt: Date?
+
+    var stopTime: Date { lock.withLock { stopIssuedAt ?? .distantFuture } }
 
     init(dtx: DTXClient, onError: @escaping (Error) -> Void) {
         self.dtx = dtx
         self.onError = onError
     }
 
-    /// 首点需要等待设备确认，不能像后续的定时更新一样被下一个坐标合并。
-    func setStartLocation(latitude: Double, longitude: Double) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            lock.lock()
-            defer { lock.unlock() }
-            guard !stopping else {
-                continuation.resume(throwing: CancellationError())
-                return
-            }
+    /// 丢弃前一段模拟未发送的坐标，等在途写入结束后再发送新起点。
+    func setStartLocation(latitude: Double, longitude: Double) async throws -> Date {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.withLock { pending = nil }
             queue.async {
+                guard self.lock.withLock({ !self.stopping }) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 continuation.resume(with: Result {
+                    let issuedAt = Date()
                     try self.dtx.setLocation(latitude: latitude, longitude: longitude, timeout: 3)
+                    return issuedAt
                 })
             }
         }
@@ -747,6 +789,7 @@ private final class DTXLocationUpdatePump: @unchecked Sendable {
             pending = nil
             lock.unlock()
             queue.async {
+                self.lock.withLock { self.stopIssuedAt = Date() }
                 continuation.resume(with: Result { try self.dtx.stopLocation() })
             }
         }
@@ -756,14 +799,55 @@ private final class DTXLocationUpdatePump: @unchecked Sendable {
 /// M2 终验：注入完成后经 CLLocationManager 读回系统级坐标。
 /// 读回的若是注入坐标，证明 LocationSimulation 对全系统 CoreLocation 生效。
 final class LocationVerifier: NSObject, CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
+    private var manager = CLLocationManager()
     private var completion: ((CLLocationCoordinate2D?, String) -> Void)?
     private var requestID = UUID()
     private var done = true
     private var expectedCoordinate: CLLocationCoordinate2D?
     private var lastObservedLocation: CLLocation?
     private var minimumTimestamp: Date?
-    private var requireDeviceLocation = false
+    private var stopTime: (() -> Date)?
+    private var requireDeviceLocation: Bool { stopTime != nil }
+    private var rejected = RejectedLocations()
+
+    /// 只记录数量和时间，不保留被拒绝的位置。
+    private struct RejectedLocations {
+        var samples = 0
+        var invalid = 0
+        var simulated = 0
+        var unknown = 0
+        var stale = 0
+        var latestDeviceTimestamp: Date?
+        var sawFreshSimulated = false
+
+        mutating func record(_ locations: [CLLocation], cutoff: Date) {
+            samples += locations.count
+            for sample in locations {
+                guard CLLocationCoordinate2DIsValid(sample.coordinate), sample.horizontalAccuracy >= 0 else {
+                    invalid += 1
+                    continue
+                }
+                switch sample.sourceInformation?.isSimulatedBySoftware {
+                case true:
+                    simulated += 1
+                    if sample.timestamp >= cutoff { sawFreshSimulated = true }
+                case false:
+                    stale += 1
+                    latestDeviceTimestamp = max(latestDeviceTimestamp ?? sample.timestamp, sample.timestamp)
+                case nil: unknown += 1
+                }
+            }
+        }
+
+        var summary: String {
+            guard samples > 0 else { return "未收到位置样本回调" }
+            var detail = "过期非模拟样本 \(stale) 条，模拟 \(simulated) 条，来源未知 \(unknown) 条，精度或坐标无效 \(invalid) 条"
+            if let latestDeviceTimestamp {
+                detail += String(format: "，最新过期非模拟样本距今 %.1f 秒", -latestDeviceTimestamp.timeIntervalSinceNow)
+            }
+            return detail
+        }
+    }
 
     override init() {
         super.init()
@@ -773,13 +857,14 @@ final class LocationVerifier: NSObject, CLLocationManagerDelegate {
 
     func verify(expectedLatitude: Double? = nil,
                 expectedLongitude: Double? = nil, minimumTimestamp: Date? = nil,
-                requireDeviceLocation: Bool = false,
+                stopTime: (() -> Date)? = nil,
                 completion: @escaping (CLLocationCoordinate2D?, String) -> Void) {
         if !done { finish(nil, "本次回读已被新的定位请求取代") }
         let currentRequest = UUID()
         requestID = currentRequest
         self.minimumTimestamp = minimumTimestamp
-        self.requireDeviceLocation = requireDeviceLocation
+        self.stopTime = stopTime
+        rejected = RejectedLocations()
         self.completion = completion
         done = false
         lastObservedLocation = nil
@@ -798,15 +883,28 @@ final class LocationVerifier: NSObject, CLLocationManagerDelegate {
         default:
             finish(nil, "定位验证失败：无定位权限（\(status.rawValue)）")
         }
-        // 超时兜底
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+        // 停止长时间模拟后，设备有时需要重新取得真实位置。
+        if requireDeviceLocation {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self, !self.done, self.requestID == currentRequest,
+                      !self.rejected.sawFreshSimulated else { return }
+                self.manager.delegate = nil
+                self.manager.stopUpdatingLocation()
+                self.manager = CLLocationManager()
+                self.manager.desiredAccuracy = kCLLocationAccuracyBest
+                self.manager.delegate = self
+                self.requestVerificationLocation()
+            }
+        }
+        let timeout = requireDeviceLocation ? 30 : 8
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeout)) { [weak self] in
             guard let self = self, self.requestID == currentRequest, !self.done else { return }
             if let loc = self.lastObservedLocation, let expected = self.expectedCoordinate {
                 let distance = loc.distance(from: CLLocation(latitude: expected.latitude,
                                                              longitude: expected.longitude))
                 self.finish(nil, String(format: "定位验证超时：最后读回位置距目标 %.0fm", distance))
             } else {
-                self.finish(nil, self.requireDeviceLocation ? "8 秒内未收到新的非模拟定位" : "8 秒内未收到有效定位")
+                self.finish(nil, self.requireDeviceLocation ? "\(timeout) 秒内未收到新的非模拟定位。\(self.rejected.summary)" : "\(timeout) 秒内未收到有效定位")
             }
         }
     }
@@ -814,6 +912,7 @@ final class LocationVerifier: NSObject, CLLocationManagerDelegate {
     private func finish(_ coordinate: CLLocationCoordinate2D?, _ message: String) {
         guard !done else { return }
         done = true
+        stopTime = nil
         manager.stopUpdatingLocation()
         let callback = completion
         completion = nil
@@ -825,18 +924,18 @@ final class LocationVerifier: NSObject, CLLocationManagerDelegate {
             finish(nil, "系统仅授权大致位置，无法核对目标坐标")
             return
         }
-        if expectedCoordinate == nil && minimumTimestamp == nil {
+        if expectedCoordinate == nil && minimumTimestamp == nil && !requireDeviceLocation {
             manager.requestLocation()
         } else {
             // requestLocation 可能只回一条上一轮模拟的缓存坐标；持续监听到本轮目标
-            // 真正传播到 locationd，或由 8 秒超时收尾。
+            // 真正传播到 locationd，或超时收尾。
             manager.startUpdatingLocation()
         }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
-        guard !done else { return }
+        guard manager === self.manager, !done else { return }
         switch status {
         case .authorizedWhenInUse, .authorizedAlways:
             requestVerificationLocation()
@@ -848,9 +947,14 @@ final class LocationVerifier: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard !done, let loc = locations.last(where: {
-            Self.accepts($0, since: minimumTimestamp, requireDeviceLocation: requireDeviceLocation)
-        }) else { return }
+        guard manager === self.manager, !done else { return }
+        let cutoff = stopTime?() ?? minimumTimestamp
+        guard let loc = locations.last(where: {
+            Self.accepts($0, since: cutoff, requireDeviceLocation: requireDeviceLocation)
+        }) else {
+            if requireDeviceLocation, let cutoff { rejected.record(locations, cutoff: cutoff) }
+            return
+        }
         if requireDeviceLocation {
             finish(loc.coordinate, "已读回非模拟定位")
             return
@@ -876,9 +980,9 @@ final class LocationVerifier: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        guard !done else { return }
+        guard manager === self.manager, !done else { return }
         if let clError = error as? CLError, clError.code == .locationUnknown,
-           expectedCoordinate != nil || minimumTimestamp != nil { return }
+           expectedCoordinate != nil || minimumTimestamp != nil || requireDeviceLocation { return }
         finish(nil, "定位验证失败：\(error.localizedDescription)")
     }
 }

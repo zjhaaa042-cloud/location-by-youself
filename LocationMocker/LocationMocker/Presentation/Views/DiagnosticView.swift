@@ -68,7 +68,7 @@ struct DiagnosticView: View {
             .disabled(manager.phase.isRunning || manager.m2LocationInjected)
 
             if manager.loopbackMode == .directLoopback {
-                Text("请先在 LocalDevVPN 中开启回环隧道，再开始诊断。")
+                Text("开始时会自动连接 LocalDevVPN。首次使用时，请允许系统添加 VPN 配置。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -158,7 +158,7 @@ struct DiagnosticView: View {
         switch manager.phase {
         case .idle: return "尚未运行。请在真机上执行；模拟器不支持 NE 隧道。"
         case .installingTunnel: return "正在安装/启用回环隧道配置…"
-        case .startingTunnel: return "正在启动隧道扩展…"
+        case .startingTunnel: return manager.loopbackMode == .directLoopback ? "正在连接 LocalDevVPN…" : "正在启动隧道扩展…"
         case .clearing: return "正在清除并确认真实位置…"
         case .handshaking: return "正在与 remotepairingd 握手…"
         case .accepted(let detail): return detail

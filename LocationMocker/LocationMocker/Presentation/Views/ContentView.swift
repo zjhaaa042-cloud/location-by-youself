@@ -65,6 +65,7 @@ struct ContentView: View {
                 Group {
                     if viewModel.trackSetupMode == .adjusting {
                         TrackAdjustPanelView()
+                            .disabled(viewModel.isInjectionConnecting && viewModel.isRemoteInjectionActive)
                     } else {
                         ControlPanelView()
                     }
@@ -234,7 +235,7 @@ struct ContentView: View {
                             .clipShape(Capsule())
                     }
                 }
-                .disabled(viewModel.isAnalyzingTrackShape)
+                .disabled(viewModel.isAnalyzingTrackShape || viewModel.simulationControlsLocked)
             }
         }
         .padding(12)

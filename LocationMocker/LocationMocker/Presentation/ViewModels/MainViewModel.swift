@@ -49,15 +49,14 @@ final class MainViewModel: ObservableObject {
     private var trackWorkingCenter: RoutePoint?
     private var workingTrackID = UUID()
     private var trackRevision = UUID()
+    private var playingTrackPoints: [RoutePoint] = []
 
     /// 跑道回放起点坐标（用于地图起点标记）
     var trackStartPoint: RoutePoint? { trackPreview.first }
 
     // MARK: - Settings
 
-    @Published var speedKmh: Float = 5 {
-        didSet { engine.updateSpeed(speedKmh) }
-    }
+    @Published private(set) var speedKmh: Float = 5
     @Published var playbackMode: PlaybackMode = .once
     @Published var routeProfile: RouteProfile = .manual
     @Published var trackName: String = ""
@@ -106,6 +105,7 @@ final class MainViewModel: ObservableObject {
                 // once 路线自然结束时也必须显式 clear，不能把末点粘在系统里。
                 if state == .idle,
                    previous == .running || previous == .paused {
+                    self.playingTrackPoints = []
                     if self.showingSimulatedLocation {
                         self.currentLocation = nil
                         self.showingSimulatedLocation = false
@@ -214,7 +214,8 @@ final class MainViewModel: ObservableObject {
     /// 「定位到当前位置」：一次性读取系统定位并把地图镜头移过去。
     /// 注入激活期间读到的是模拟坐标（与系统状态一致）。
     func locateToCurrentPosition() {
-        guard !isLocating, !isClearingLocation else { return }
+        guard !isLocating, !isInjectionConnecting, !isClearingLocation else { return }
+        if injectionManager.retryUnconfirmedRestoration() { return }
         let requestID = UUID()
         locateRequestID = requestID
         isLocating = true
@@ -302,7 +303,6 @@ final class MainViewModel: ObservableObject {
 
     var simulationControlsLocked: Bool {
         isInjectionConnecting || isClearingLocation || injectionManager.phase.isRunning
-            || simulationState == .running || simulationState == .paused
     }
 
     func startFixedSimulation() {
@@ -327,20 +327,16 @@ final class MainViewModel: ObservableObject {
             return
         }
         guard !simulationControlsLocked else { return }
-        let config = SimulationConfig(
-            points: markers,
-            speedKmh: speedKmh,
-            mode: playbackMode,
-            updateIntervalMs: 1000,
-            routeProfile: routeProfile
-        )
-        startRemoteInjection(at: markers[0]) { [weak self] in
+        let points = markers
+        startRemoteInjection(at: points[0]) { [weak self] in
             guard let self else { return }
+            let config = SimulationConfig(points: points, speedKmh: self.speedKmh,
+                                          mode: self.playbackMode, routeProfile: self.routeProfile)
             self.engine.startRoute(config: config)
             if self.isTweakMode {
                 TweakBridge.writeRoute(
-                    points: self.markers,
-                    speedMs: RouteMath.speedKmhToMetersPerSecond(self.speedKmh),
+                    points: points,
+                    speedMs: RouteMath.speedKmhToMetersPerSecond(config.speedKmh),
                     bearing: 0,
                     mode: config.mode.rawValue
                 )
@@ -349,12 +345,12 @@ final class MainViewModel: ObservableObject {
     }
 
     func pauseSimulation() {
-        guard !isClearingLocation, engine.state == .running else { return }
+        guard !simulationControlsLocked, engine.state == .running else { return }
         engine.pause()
     }
 
     func resumeSimulation() {
-        guard !isClearingLocation, engine.state == .paused else { return }
+        guard !simulationControlsLocked, engine.state == .paused else { return }
         engine.resume()
     }
 
@@ -380,9 +376,18 @@ final class MainViewModel: ObservableObject {
         if requestedRevision == nil {
             invalidateTrackRequests()
         }
+        let wasRunning = engine.state == .running
         isInjectionConnecting = true
+        if wasRunning { engine.pause() }
         Task { @MainActor in
-            defer { self.isInjectionConnecting = false }
+            defer {
+                self.isInjectionConnecting = false
+                // 若在发送新起点前取消，原注入和游标仍可继续。
+                if wasRunning, self.engine.state == .paused, self.isRemoteInjectionActive,
+                   !self.isClearingLocation {
+                    self.engine.resume()
+                }
+            }
             let isCurrent: @MainActor () -> Bool = {
                 requestedRevision == nil || requestedRevision == self.trackRevision
             }
@@ -399,9 +404,14 @@ final class MainViewModel: ObservableObject {
                     clear: {
                         self.isInjectionStopping = true
                         await self.injectionManager.clearInjectedLocationAndWait()
+                        self.engine.stop()
                         self.isInjectionStopping = false
                     },
                     onReady: {
+                        if requestedRevision == nil {
+                            self.playingTrackPoints = []
+                            self.cancelTrackSetup()
+                        }
                         self.showSimulatedPoint(point)
                         onReady()
                     }
@@ -438,8 +448,14 @@ final class MainViewModel: ObservableObject {
         }
     }
 
+    var speedControlProfile: RouteProfile { engine.activeRouteProfile ?? routeProfile }
+    var effectiveSpeedKmh: Float { speedControlProfile.boundedSpeedKmh(speedKmh) }
+    var showsSpeedControl: Bool { isHoldingDiagnosticLocation || engine.activeRouteProfile != nil }
+
     func updateSpeed(_ speed: Float) {
-        speedKmh = speed
+        guard speed.isFinite else { return }
+        speedKmh = speedControlProfile.boundedSpeedKmh(speed)
+        engine.updateSpeed(speedKmh)
     }
 
     // MARK: - Track setup (manual aiming / POI-assisted / fine-tuning)
@@ -454,10 +470,8 @@ final class MainViewModel: ObservableObject {
 
     /// 手动模式第一步：进入准星对准状态（不依赖 POI 搜索）
     func beginTrackAiming() {
+        guard !simulationControlsLocked else { return }
         invalidateTrackRequests()
-        if simulationState == .running || simulationState == .paused {
-            stopSimulation()
-        }
         trackSetupMode = .aiming
     }
 
@@ -465,6 +479,7 @@ final class MainViewModel: ObservableObject {
     /// 然后进入微调状态。识别失败（快照失败、无绿块等）完全回退到默认行为
     /// （方向按 trackOrientation 设置、周长 400、中心=地图中心），不阻塞流程。
     func generateTrackAtMapCenter() {
+        guard !simulationControlsLocked, trackSetupMode == .aiming else { return }
         let revision = invalidateTrackRequests()
         let center = RoutePoint(lat: mapRegion.center.latitude, lon: mapRegion.center.longitude)
         isAnalyzingTrackShape = true
@@ -495,6 +510,7 @@ final class MainViewModel: ObservableObject {
 
     /// POI 自动检测（辅助手段）：唯一候选直接进微调；多个候选发布列表由用户选择
     func detectNearbyTrack() {
+        guard !simulationControlsLocked else { return }
         let revision = invalidateTrackRequests()
         let center = mapRegion.center
         findTracks(center) { [weak self] result in
@@ -518,6 +534,7 @@ final class MainViewModel: ObservableObject {
 
     /// 用户从候选列表中选定操场，进入微调
     func selectTrackCandidate(_ scored: ScoredTrackCandidate) {
+        guard !simulationControlsLocked else { return }
         invalidateTrackRequests()
         beginTrackAdjust(center: scored.center, name: scored.name, moveMapToCenter: true)
         // 色值精修：修正 POI 坐标偏移（实测可达 200–400m），失败保持现状
@@ -569,22 +586,21 @@ final class MainViewModel: ObservableObject {
     }
 
     /// 确认微调结果并开始模拟
-    func confirmTrackAndStart() {
+    func confirmTrackAndStart(presetSpeedKmh: Float? = nil) {
         guard let center = trackWorkingCenter, trackPreview.count >= 2 else { return }
         guard !simulationControlsLocked else { return }
         let revision = invalidateTrackRequests()
         let points = trackPreview
-        let config = SimulationConfig(
-            points: points,
-            speedKmh: speedKmh,
-            mode: playbackMode,
-            updateIntervalMs: 250,
-            routeProfile: .trackRunning
-        )
         startRemoteInjection(at: points[0], trackRevision: revision) { [weak self] in
             guard let self else { return }
+            if let presetSpeedKmh {
+                self.speedKmh = RouteProfile.trackRunning.boundedSpeedKmh(presetSpeedKmh)
+            }
+            let config = SimulationConfig(points: points, speedKmh: self.speedKmh, mode: self.playbackMode,
+                                          updateIntervalMs: 250, routeProfile: .trackRunning)
             self.settingsRepo.saveTrack(name: self.trackName, center: center)
             self.trackSetupMode = .off
+            self.playingTrackPoints = points
             self.engine.startRoute(config: config)
         }
     }
@@ -593,7 +609,7 @@ final class MainViewModel: ObservableObject {
     func cancelTrackSetup() {
         invalidateTrackRequests()
         trackSetupMode = .off
-        trackPreview = []
+        trackPreview = playingTrackPoints
         trackWorkingCenter = nil
     }
 
@@ -604,9 +620,6 @@ final class MainViewModel: ObservableObject {
         rotationOverride: Double? = nil,
         perimeterOverride: Double? = nil
     ) {
-        if simulationState == .running || simulationState == .paused {
-            stopSimulation()
-        }
         workingTrackID = UUID()
         trackName = savedTracksRepo.availableName(basedOn: name)
         trackWorkingCenter = center
@@ -790,10 +803,8 @@ final class MainViewModel: ObservableObject {
 
     /// 载入收藏的跑道：恢复全部生成参数并进入微调状态，地图移到跑道中心
     func loadSavedTrack(_ track: SavedTrack) {
+        guard !simulationControlsLocked else { return }
         invalidateTrackRequests()
-        if simulationState == .running || simulationState == .paused {
-            stopSimulation()
-        }
         workingTrackID = track.id
         trackName = track.name
         trackWorkingCenter = track.center

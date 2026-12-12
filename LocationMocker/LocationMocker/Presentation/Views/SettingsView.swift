@@ -3,16 +3,20 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var viewModel: MainViewModel
     @Environment(\.dismiss) private var dismiss
+    @State private var speedDraft: Float?
+    @FocusState private var isEditingSpeed: Bool
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("模拟参数") {
                     HStack {
-                        Text("速度 (km/h)")
+                        let range = viewModel.speedControlProfile.speedRangeKmh
+                        Text("速度 (\(Int(range.lowerBound))–\(Int(range.upperBound)) km/h)")
                         Spacer()
-                        TextField("速度", value: $viewModel.speedKmh, format: .number)
+                        TextField("速度", value: $speedDraft, format: .number)
                             .keyboardType(.decimalPad)
+                            .focused($isEditingSpeed)
                             .multilineTextAlignment(.trailing)
                             .frame(width: 80)
                     }
@@ -94,11 +98,29 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
+                        applySpeedDraft()
                         viewModel.saveSettings()
                         dismiss()
                     }
                 }
             }
+            .onAppear { speedDraft = viewModel.effectiveSpeedKmh }
+            .onChange(of: viewModel.speedControlProfile) { _, _ in speedDraft = viewModel.effectiveSpeedKmh }
+            .onChange(of: speedDraft) { _, value in
+                if isEditingSpeed, let value, viewModel.speedControlProfile.speedRangeKmh.contains(value) {
+                    viewModel.updateSpeed(value)
+                }
+            }
+            .onChange(of: isEditingSpeed) { _, editing in
+                if !editing { applySpeedDraft() }
+            }
         }
+    }
+
+    private func applySpeedDraft() {
+        if let speedDraft, speedDraft != viewModel.effectiveSpeedKmh {
+            viewModel.updateSpeed(speedDraft)
+        }
+        speedDraft = viewModel.effectiveSpeedKmh
     }
 }

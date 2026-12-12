@@ -3,8 +3,13 @@ import SwiftUI
 /// 跑道微调面板：生成后、开始模拟前调整位置 / 旋转 / 周长，地图预览实时更新
 struct TrackAdjustPanelView: View {
     @EnvironmentObject var viewModel: MainViewModel
+    @State private var presetSpeedKmh: Float?
+    @State private var showSpeedPicker = false
 
     private let nudgeStepMeters: Double = 10
+    private var trackSpeedKmh: Float {
+        presetSpeedKmh ?? RouteProfile.trackRunning.boundedSpeedKmh(viewModel.speedKmh)
+    }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -19,6 +24,23 @@ struct TrackAdjustPanelView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
+                Button {
+                    showSpeedPicker = true
+                } label: {
+                    Label(String(format: "%.1f km/h", trackSpeedKmh), systemImage: "speedometer")
+                        .font(.caption)
+                        .monospacedDigit()
+                }
+                .accessibilityLabel("跑道预设速度")
+                .accessibilityValue(String(format: "%.1f km/h", trackSpeedKmh))
+                .popover(isPresented: $showSpeedPicker) {
+                    SimulationSpeedSlider(title: "跑道速度", profile: .trackRunning,
+                                          speedKmh: Binding(get: { trackSpeedKmh }, set: { presetSpeedKmh = $0 }))
+                        .padding()
+                        .frame(width: 280)
+                        .presentationCompactAdaptation(.popover)
+                }
+                .disabled(viewModel.isInjectionConnecting)
                 // 保存当前跑道，之后可载入继续微调或导出 GPX。
                 Button {
                     viewModel.saveCurrentTrackToLibrary()
@@ -137,7 +159,7 @@ struct TrackAdjustPanelView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
 
                 Button {
-                    viewModel.confirmTrackAndStart()
+                    viewModel.confirmTrackAndStart(presetSpeedKmh: presetSpeedKmh)
                 } label: {
                     Label(viewModel.isInjectionConnecting ? "正在连接…" : "确认并开始", systemImage: "play.fill")
                         .font(.system(size: 14, weight: .semibold))

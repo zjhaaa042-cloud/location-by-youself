@@ -12,7 +12,7 @@ struct ControlPanelView: View {
             if viewModel.isInjectionConnecting || viewModel.isClearingLocation {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(viewModel.isClearingLocation ? "正在确认真实位置…" : "正在启动位置模拟…")
+                    Text(connectionStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -23,8 +23,12 @@ struct ControlPanelView: View {
             mainActions
                 .disabled(viewModel.isInjectionConnecting || viewModel.isClearingLocation)
 
-            if viewModel.showsSimulationControls {
-                speedControl
+            if viewModel.showsSpeedControl {
+                SimulationSpeedSlider(
+                    title: viewModel.isHoldingDiagnosticLocation ? "路线预设速度" : "速度",
+                    profile: viewModel.speedControlProfile,
+                    speedKmh: Binding(get: { viewModel.effectiveSpeedKmh }, set: viewModel.updateSpeed)
+                )
                     .disabled(viewModel.isInjectionConnecting || viewModel.isClearingLocation)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -58,6 +62,15 @@ struct ControlPanelView: View {
                 showDiagnostic = true
             }
         }
+    }
+
+    private var connectionStatus: String {
+        if viewModel.isClearingLocation { return "正在确认真实位置…" }
+        if viewModel.injectionManager.phase == .startingTunnel,
+           viewModel.injectionManager.loopbackMode == .directLoopback {
+            return "正在连接 LocalDevVPN…"
+        }
+        return "正在启动位置模拟…"
     }
 
     @ViewBuilder
@@ -130,33 +143,6 @@ struct ControlPanelView: View {
         }
     }
 
-    private var speedControl: some View {
-        // 跑道和自然跑步的基础速度由 NaturalRunCursor 限制在 6...12 km/h。
-        let naturalRun = viewModel.engine.isNaturalRun
-        let range: ClosedRange<Float> = naturalRun ? 6...12 : 5...12
-        let speed = min(max(viewModel.speedKmh, range.lowerBound), range.upperBound)
-        return VStack(spacing: 8) {
-            HStack {
-                Text(viewModel.isHoldingDiagnosticLocation ? "路线 / 跑道预设速度" : "速度")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text(String(format: "%.1f km/h", naturalRun ? speed : viewModel.speedKmh))
-                    .font(.caption2)
-                    .monospacedDigit()
-                    .foregroundColor(.secondary)
-            }
-            Slider(value: Binding(
-                get: { speed },
-                set: { viewModel.updateSpeed($0) }
-            ), in: range, step: 0.1) {
-                Text("速度")
-            }
-            .tint(.blue)
-        }
-        .padding(.vertical, 4)
-    }
-
     private var bottomToolbar: some View {
         HStack(spacing: 24) {
             toolbarButton(icon: "gearshape.fill", label: "设置") {
@@ -165,6 +151,7 @@ struct ControlPanelView: View {
             toolbarButton(icon: "folder.fill", label: "保存") {
                 showSaved = true
             }
+            .disabled(viewModel.simulationControlsLocked)
             toolbarButton(icon: "arrow.uturn.backward", label: "撤销") {
                 viewModel.undoLastMarker()
             }
@@ -179,7 +166,8 @@ struct ControlPanelView: View {
             toolbarButton(icon: "stethoscope", label: "诊断") {
                 showDiagnostic = true
             }
-            .disabled(viewModel.simulationControlsLocked)
+            .disabled(viewModel.simulationControlsLocked || viewModel.simulationState == .running
+                      || viewModel.simulationState == .paused)
         }
     }
 
@@ -218,5 +206,28 @@ struct ControlPanelView: View {
             }
         }
         .foregroundColor(.secondary)
+    }
+}
+
+/// 诊断后的预设、播放中调速和跑道微调使用同一组单位与范围。
+struct SimulationSpeedSlider: View {
+    let title: String
+    let profile: RouteProfile
+    @Binding var speedKmh: Float
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption)
+            Slider(value: $speedKmh, in: profile.speedRangeKmh, step: 0.1) {
+                Text(title)
+            }
+            .labelsHidden()
+            .tint(.blue)
+            Text(String(format: "%.1f km/h", speedKmh))
+                .font(.caption2)
+                .monospacedDigit()
+        }
+        .foregroundStyle(.secondary)
     }
 }

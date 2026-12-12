@@ -16,7 +16,7 @@ struct SavedSettings: Codable, Equatable {
     /// 而不是整个解码失败丢掉全部已存设置
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        speedKmh = try c.decodeIfPresent(Float.self, forKey: .speedKmh) ?? 5
+        speedKmh = RouteProfile.manual.boundedSpeedKmh(try c.decodeIfPresent(Float.self, forKey: .speedKmh) ?? 5)
         playbackMode = try c.decodeIfPresent(PlaybackMode.self, forKey: .playbackMode) ?? .once
         routeProfile = try c.decodeIfPresent(RouteProfile.self, forKey: .routeProfile) ?? .manual
         points = try c.decodeIfPresent([RoutePoint].self, forKey: .points) ?? []
@@ -43,7 +43,7 @@ final class SettingsRepository: ObservableObject {
     }
 
     func saveSpeed(_ speedKmh: Float) {
-        settings.speedKmh = min(max(speedKmh, 5), 120)
+        settings.speedKmh = RouteProfile.manual.boundedSpeedKmh(speedKmh)
         persist()
     }
 

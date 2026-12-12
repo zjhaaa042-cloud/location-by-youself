@@ -129,6 +129,33 @@ final class SavedTracksRepositoryTests: XCTestCase {
 
 final class RouteSettingsPersistenceTests: XCTestCase {
     @MainActor
+    func testSpeedBoundsAgreeBetweenSavedSettingsRouteAndTrack() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data(#"{"speedKmh":0}"#.utf8), forKey: "saved_settings")
+        let model = MainViewModel(settingsRepo: SettingsRepository(defaults: defaults))
+        XCTAssertEqual(model.effectiveSpeedKmh, 5)
+        model.updateSpeed(30)
+        XCTAssertEqual(model.effectiveSpeedKmh, 30)
+        model.updateSpeed(.nan)
+        XCTAssertEqual(model.speedKmh, 30)
+        model.updateSpeed(200)
+        XCTAssertEqual(model.effectiveSpeedKmh, 120)
+        model.updateSpeed(0)
+        XCTAssertEqual(model.effectiveSpeedKmh, 5)
+
+        model.routeProfile = .trackRunning
+        XCTAssertEqual(model.effectiveSpeedKmh, 6)
+        model.updateSpeed(30)
+        XCTAssertEqual(model.effectiveSpeedKmh, 12)
+        model.saveSettings()
+        XCTAssertEqual(SettingsRepository(defaults: defaults).settings.speedKmh, 12)
+        let config = SimulationConfig(points: [], speedKmh: 30, mode: .once, routeProfile: .trackRunning)
+        XCTAssertEqual(config.speedKmh, 12)
+    }
+
+    @MainActor
     func testRouteEditsPersistWithoutReopeningSettings() throws {
         let suite = "RouteSettingsTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

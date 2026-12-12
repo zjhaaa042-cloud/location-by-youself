@@ -1,7 +1,30 @@
 import XCTest
+import UIKit
 @testable import LocationMocker
 
 final class TrackSetupRaceTests: XCTestCase {
+    @MainActor
+    func testReplacementRouteAdvancesWhileDraggingWithoutPublishingIdle() throws {
+        let engine = SimulationEngine()
+        defer { engine.stop() }
+        let first = RoutePoint(lat: 39.92, lon: 116.42)
+        engine.startFixed(point: first)
+        var states: [SimulationState] = []
+        let observation = engine.$state.sink { states.append($0) }
+        defer { observation.cancel() }
+        engine.startRoute(config: SimulationConfig(points: [first, RoutePoint(lat: 39.93, lon: 116.42)],
+                                                   speedKmh: 36, mode: .once, updateIntervalMs: 100))
+
+        // 手指持续拖动时，主循环处在 tracking 模式。
+        let deadline = Date().addingTimeInterval(2)
+        while (engine.currentPoint == nil || engine.currentPoint == first), Date() < deadline {
+            RunLoop.main.run(mode: .tracking, before: deadline)
+        }
+        XCTAssertTrue(try XCTUnwrap(engine.progress).isRoute)
+        XCTAssertNotEqual(engine.currentPoint, first)
+        XCTAssertFalse(states.contains(.idle))
+    }
+
     @MainActor
     func testCancelledConnectionAwaitsCleanupAndDoesNotStartPlayback() async throws {
         var current = true

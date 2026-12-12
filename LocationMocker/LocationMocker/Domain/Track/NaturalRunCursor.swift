@@ -21,7 +21,7 @@ final class NaturalRunCursor {
     init(route: [RoutePoint], mode: PlaybackMode, baseSpeedKmh: Float = 8.5, updateIntervalMs: Int = 1000) {
         self.points = Self.closeRoute(route)
         self.mode = mode
-        self.currentBaseSpeedKmh = Double(min(max(baseSpeedKmh, 6), 12))
+        self.currentBaseSpeedKmh = Double(RouteProfile.trackRunning.boundedSpeedKmh(baseSpeedKmh))
         self.updateIntervalMs = updateIntervalMs
 
         var cum = [0.0]
@@ -34,7 +34,7 @@ final class NaturalRunCursor {
     }
 
     func updateBaseSpeedKmh(_ speedKmh: Float) {
-        currentBaseSpeedKmh = Double(min(max(speedKmh, 6), 12))
+        currentBaseSpeedKmh = Double(RouteProfile.trackRunning.boundedSpeedKmh(speedKmh))
     }
 
     func next() -> RouteSample? {
@@ -93,8 +93,8 @@ final class NaturalRunCursor {
     private func smoothedSpeed(_ progress: Double) -> Float {
         let wave = sin(progress * 2 * .pi * 3 + lapPhase) * 0.35 +
             sin(progress * 2 * .pi * 7 + lapPhase * 0.7) * 0.15
-        let speedKmh = min(max(currentBaseSpeedKmh + lapSpeedOffsetKmh + wave, 6), 12)
-        let target = speedKmh / 3.6
+        let speedKmh = Float(currentBaseSpeedKmh + lapSpeedOffsetKmh + wave)
+        let target = Double(RouteProfile.trackRunning.boundedSpeedKmh(speedKmh)) / 3.6
         let alpha = min(max(Double(updateIntervalMs) / 1500.0, 0.08), 0.28)
         smoothedSpeedMps += (target - smoothedSpeedMps) * alpha
         return Float(smoothedSpeedMps)

@@ -12,39 +12,28 @@ final class SimulationEngine: ObservableObject {
     private var manualCursor: PlaybackCursor?
     private var naturalCursor: NaturalRunCursor?
     private var timer: Timer?
-    private var paused = false
 
     /// 后台保活（后台定位 + 静音音频）：模拟运行期间防止进程被系统挂起
     private let keepAlive = BackgroundKeepAlive()
 
     var currentPoint: RoutePoint? { progress?.point }
     var isNaturalRun: Bool { naturalCursor != nil }
+    var activeRouteProfile: RouteProfile? { config?.routeProfile }
 
     /// 后台保活是否激活（供 UI 显示保活状态指示）
     var isKeepAliveActive: Bool { keepAlive.isActive }
 
     func startFixed(point: RoutePoint) {
-        stop()
-        state = .running
-        keepAlive.start()
-        paused = false
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.paused else { return }
-                self.progress = SimulationProgress(
-                    point: point,
-                    speedMetersPerSecond: 0,
-                    bearingDegrees: 0,
-                    isRoute: false
-                )
-            }
+        resetPlayback()
+        startTimer(every: 1) { engine in
+            engine.progress = SimulationProgress(point: point, speedMetersPerSecond: 0,
+                                                 bearingDegrees: 0, isRoute: false)
         }
     }
 
     func startRoute(config: SimulationConfig) {
-        stop()
+        resetPlayback()
         self.config = config
-        paused = false
 
         if config.routeProfile == .trackRunning {
             naturalCursor = NaturalRunCursor(
@@ -53,31 +42,33 @@ final class SimulationEngine: ObservableObject {
                 baseSpeedKmh: config.speedKmh,
                 updateIntervalMs: config.updateIntervalMs
             )
-            manualCursor = nil
         } else {
             let samples = RoutePlanner().buildSamples(config: config)
             manualCursor = PlaybackCursor(samples: samples, mode: config.mode)
             manualSpeedKmh = config.speedKmh
-            naturalCursor = nil
         }
 
-        state = .running
-        keepAlive.start()
-        let interval = Double(config.updateIntervalMs) / 1000.0
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.tick()
+        startTimer(every: Double(config.updateIntervalMs) / 1000) { $0.tick() }
+    }
+
+    private func startTimer(every interval: TimeInterval, update: @escaping @MainActor (SimulationEngine) -> Void) {
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] firingTimer in
+            MainActor.assumeIsolated {
+                guard let self, firingTimer === self.timer, self.state == .running else { return }
+                update(self)
             }
         }
+        self.timer = timer
+        keepAlive.start()
+        state = .running
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func pause() {
-        paused = true
         state = .paused
     }
 
     func resume() {
-        paused = false
         state = .running
     }
 
@@ -88,19 +79,22 @@ final class SimulationEngine: ObservableObject {
     }
 
     func stop() {
+        resetPlayback()
+        keepAlive.stop()
+        state = .idle
+    }
+
+    // 切换路线时只替换游标和定时器。idle 表示模拟确实结束，会触发系统定位恢复。
+    private func resetPlayback() {
         timer?.invalidate()
         timer = nil
         manualCursor = nil
         naturalCursor = nil
-        paused = false
         config = nil
         progress = nil
-        state = .idle
-        keepAlive.stop()
     }
 
     private func tick() {
-        guard !paused else { return }
         let sample: RouteSample?
         if let manualCursor, let config {
             let interval = Double(config.updateIntervalMs) / 1000

@@ -35,6 +35,19 @@ enum PlaybackMode: String, Codable, CaseIterable {
 enum RouteProfile: String, Codable, CaseIterable {
     case manual = "Manual"
     case trackRunning = "TrackRunning"
+
+    var speedRangeKmh: ClosedRange<Float> {
+        switch self {
+        case .manual: return 5...120
+        case .trackRunning: return 6...12
+        }
+    }
+
+    func boundedSpeedKmh(_ speed: Float) -> Float {
+        let range = speedRangeKmh
+        guard speed.isFinite else { return range.lowerBound }
+        return min(max(speed, range.lowerBound), range.upperBound)
+    }
 }
 
 // MARK: - SimulationConfig
@@ -54,7 +67,7 @@ struct SimulationConfig: Codable {
         routeProfile: RouteProfile = .manual
     ) {
         self.points = points
-        self.speedKmh = speedKmh
+        self.speedKmh = routeProfile.boundedSpeedKmh(speedKmh)
         // Apply the closed-track policy to every simulation entry point.
         self.mode = routeProfile == .trackRunning ? .loop : mode
         self.updateIntervalMs = updateIntervalMs
